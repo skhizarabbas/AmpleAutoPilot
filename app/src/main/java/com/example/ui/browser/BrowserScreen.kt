@@ -1,0 +1,790 @@
+package com.example.ui.browser
+
+import android.view.View
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.GppBad
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.PublicOff
+import androidx.compose.material.icons.outlined.Tab
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.domain.model.SessionTab
+import com.example.engine.browser.BrowserError
+import com.example.engine.browser.BrowserTabRuntimeState
+import com.example.engine.webview.AndroidBrowserViewportHost
+import com.example.engine.webview.SafeDownloadHelper
+import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.ErrorStateView
+import com.example.ui.components.LoadingStateView
+import com.example.ui.state.UiState
+import com.example.ui.theme.MonoCodeStyle
+
+@Composable
+fun BrowserScreen(
+    viewModel: BrowserViewModel,
+    viewportHost: AndroidBrowserViewportHost,
+    onExitBrowser: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val addressError by viewModel.addressError.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+
+    var showTabSwitcher by remember { mutableStateOf(false) }
+    var showCloseAllConfirm by remember { mutableStateOf(false) }
+    var showStorageInfo by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
+    LaunchedEffect(snackbarMessage) {
+        val msg = snackbarMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearSnackbar()
+        }
+    }
+
+    val currentData = (uiState as? UiState.Success)?.data
+    val activeRuntime = currentData?.activeTabRuntime
+
+    BackHandler(enabled = true) {
+        if (activeRuntime?.canGoBack == true) {
+            viewModel.goBack()
+        } else {
+            onExitBrowser()
+        }
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.safeDrawing,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        bottomBar = {
+            if (currentData != null) {
+                BrowserBottomControlBar(
+                    canGoBack = activeRuntime?.canGoBack == true,
+                    canGoForward = activeRuntime?.canGoForward == true,
+                    isLoading = activeRuntime?.isLoading == true,
+                    hasActiveTab = currentData.activeTab != null,
+                    tabCount = currentData.tabs.size,
+                    onBack = viewModel::goBack,
+                    onForward = viewModel::goForward,
+                    onReloadOrStop = {
+                        if (activeRuntime?.isLoading == true) viewModel.stopLoading() else viewModel.reload()
+                    },
+                    onNewTab = { viewModel.createNewTab() },
+                    onOpenTabs = { showTabSwitcher = true }
+                )
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (val state = uiState) {
+                is UiState.Loading -> LoadingStateView("Starting browser session…")
+                is UiState.Error -> ErrorStateView(
+                    message = state.message,
+                    onRetry = viewModel::retry
+                )
+                is UiState.Success -> {
+                    val data = state.data
+                    val activeTab = data.activeTab
+                    val runtime = data.activeTabRuntime
+
+                    BrowserTopAddressBar(
+                        sessionName = data.session.name,
+                        currentUrl = runtime?.currentUrl ?: activeTab?.url.orEmpty(),
+                        isSecureHttps = runtime?.isSecureHttps == true,
+                        hasSslError = runtime?.error is BrowserError.SslError,
+                        tabCount = data.tabs.size,
+                        addressError = addressError,
+                        showOverflowMenu = showOverflowMenu,
+                        onDismissOverflow = { showOverflowMenu = false },
+                        onOpenOverflow = { showOverflowMenu = true },
+                        onExitBrowser = onExitBrowser,
+                        onSubmitAddress = { raw ->
+                            focusManager.clearFocus()
+                            viewModel.navigateToAddress(raw)
+                        },
+                        onClearAddressError = viewModel::clearAddressError,
+                        onOpenTabs = { showTabSwitcher = true },
+                        onClearSiteData = {
+                            showOverflowMenu = false
+                            viewModel.clearSharedBrowsingData()
+                        },
+                        onShowStorageInfo = {
+                            showOverflowMenu = false
+                            showStorageInfo = true
+                        },
+                        onRequestCloseAll = {
+                            showOverflowMenu = false
+                            if (data.tabs.isNotEmpty()) showCloseAllConfirm = true
+                        }
+                    )
+
+                    // Loading progress indicator
+                    if (runtime != null && runtime.isLoading) {
+                        LinearProgressIndicator(
+                            progress = { (runtime.progress / 100f).coerceIn(0.05f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.5.dp)
+                                .testTag("browser_loading_progress"),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    } else {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+
+                    // Honest shared-storage info bar (tappable for details)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showStorageInfo = true },
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${data.session.name} · ${runtime?.title ?: "No Active Tab"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = data.engineStatus.storageModel.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                    }
+
+                    // Main Viewport area
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.background)
+                    ) {
+                        if (activeTab == null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(20.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                EmptyStateCard(
+                                    icon = Icons.Outlined.Tab,
+                                    title = stringResource(R.string.browser_empty_tabs_title),
+                                    subtitle = stringResource(R.string.browser_empty_tabs_subtitle),
+                                    actionLabel = stringResource(R.string.browser_new_tab),
+                                    onAction = { viewModel.createNewTab() },
+                                    actionTestTag = "browser_empty_new_tab_button"
+                                )
+                            }
+                        } else {
+                            BrowserViewportContainer(
+                                tab = activeTab,
+                                viewportHost = viewportHost,
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            val error = runtime?.error
+                            if (error != null) {
+                                BrowserErrorOverlay(
+                                    error = error,
+                                    canGoBack = runtime.canGoBack,
+                                    onGoBack = {
+                                        viewModel.dismissError()
+                                        viewModel.goBack()
+                                    },
+                                    onReload = { viewModel.reload() },
+                                    onDismiss = { viewModel.dismissError() }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTabSwitcher && currentData != null) {
+        TabSwitcherBottomSheet(
+            session = currentData.session,
+            tabs = currentData.tabs,
+            activeTabId = currentData.activeTab?.id,
+            engineStatus = currentData.engineStatus,
+            onSelectTab = viewModel::switchTab,
+            onCloseTab = viewModel::closeTab,
+            onNewTab = { viewModel.createNewTab() },
+            onRequestCloseAll = {
+                showTabSwitcher = false
+                showCloseAllConfirm = true
+            },
+            onDismiss = { showTabSwitcher = false }
+        )
+    }
+
+    if (showCloseAllConfirm && currentData != null) {
+        CloseAllTabsConfirmDialog(
+            tabCount = currentData.tabs.size,
+            onDismiss = { showCloseAllConfirm = false },
+            onConfirm = {
+                viewModel.closeAllTabs()
+                showCloseAllConfirm = false
+            }
+        )
+    }
+
+    if (showStorageInfo && currentData != null) {
+        StorageIsolationInfoDialog(
+            engineStatus = currentData.engineStatus,
+            onDismiss = { showStorageInfo = false }
+        )
+    }
+
+    activeRuntime?.pendingDownload?.let { download ->
+        DownloadConfirmationDialog(
+            download = download,
+            onDismiss = viewModel::clearPendingDownload,
+            onConfirmDownload = {
+                val result = SafeDownloadHelper.enqueueUserConfirmedDownload(context, download)
+                viewModel.clearPendingDownload()
+                viewModel.showMessage(
+                    result.getOrElse { it.message ?: "Download could not be started." }
+                )
+            }
+        )
+    }
+}
+
+@Composable
+private fun BrowserViewportContainer(
+    tab: SessionTab,
+    viewportHost: AndroidBrowserViewportHost,
+    modifier: Modifier = Modifier
+) {
+    var attachedChild by remember(tab.id) { mutableStateOf<View?>(null) }
+
+    DisposableEffect(tab.id) {
+        onDispose {
+            attachedChild?.let { viewportHost.detachViewportView(it) }
+            attachedChild = null
+        }
+    }
+
+    AndroidView(
+        modifier = modifier.testTag("browser_viewport_${tab.id}"),
+        factory = { context ->
+            FrameLayout(context).also { container ->
+                val child = viewportHost.obtainViewportView(
+                    hostContext = context,
+                    tabId = tab.id,
+                    sessionId = tab.sessionId,
+                    initialUrl = tab.url,
+                    initialTitle = tab.title
+                )
+                container.addView(child)
+                attachedChild = child
+            }
+        },
+        update = { container ->
+            val desired = viewportHost.obtainViewportView(
+                hostContext = container.context,
+                tabId = tab.id,
+                sessionId = tab.sessionId,
+                initialUrl = tab.url,
+                initialTitle = tab.title
+            )
+            if (container.childCount != 1 || container.getChildAt(0) !== desired) {
+                container.removeAllViews()
+                container.addView(desired)
+                attachedChild = desired
+            }
+        },
+        onRelease = { container ->
+            for (i in 0 until container.childCount) {
+                viewportHost.detachViewportView(container.getChildAt(i))
+            }
+            container.removeAllViews()
+            attachedChild = null
+        }
+    )
+}
+
+@Composable
+private fun BrowserTopAddressBar(
+    sessionName: String,
+    currentUrl: String,
+    isSecureHttps: Boolean,
+    hasSslError: Boolean,
+    tabCount: Int,
+    addressError: String?,
+    showOverflowMenu: Boolean,
+    onDismissOverflow: () -> Unit,
+    onOpenOverflow: () -> Unit,
+    onExitBrowser: () -> Unit,
+    onSubmitAddress: (String) -> Unit,
+    onClearAddressError: () -> Unit,
+    onOpenTabs: () -> Unit,
+    onClearSiteData: () -> Unit,
+    onShowStorageInfo: () -> Unit,
+    onRequestCloseAll: () -> Unit
+) {
+    var addressInput by remember(currentUrl) { mutableStateOf(currentUrl) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onExitBrowser,
+                modifier = Modifier.testTag("browser_exit_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.cd_browser_exit),
+                    tint = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.background,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = when {
+                        addressError != null || hasSslError -> MaterialTheme.colorScheme.error
+                        isSecureHttps -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                        else -> MaterialTheme.colorScheme.outline
+                    }
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = when {
+                            hasSslError -> Icons.Outlined.GppBad
+                            isSecureHttps -> Icons.Filled.Lock
+                            else -> Icons.Outlined.LockOpen
+                        },
+                        contentDescription = when {
+                            hasSslError -> "SSL certificate error"
+                            isSecureHttps -> "HTTPS connection"
+                            else -> "Non-HTTPS address"
+                        },
+                        tint = when {
+                            hasSslError -> MaterialTheme.colorScheme.error
+                            isSecureHttps -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.tertiary
+                        },
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    BasicTextField(
+                        value = addressInput,
+                        onValueChange = {
+                            addressInput = it
+                            if (addressError != null) onClearAddressError()
+                        },
+                        singleLine = true,
+                        textStyle = MonoCodeStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Go
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onGo = { onSubmitAddress(addressInput) }
+                        ),
+                        decorationBox = { innerTextField ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (addressInput.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.browser_address_placeholder),
+                                        style = MonoCodeStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("browser_address_input")
+                    )
+                    if (addressInput.isNotEmpty()) {
+                        IconButton(
+                            onClick = { addressInput = "" },
+                            modifier = Modifier.testTag("browser_clear_address_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Clear address bar",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Box {
+                IconButton(
+                    onClick = onOpenOverflow,
+                    modifier = Modifier.testTag("browser_menu_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = stringResource(R.string.cd_browser_menu),
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = onDismissOverflow
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Session: $sessionName ($tabCount tabs)") },
+                        leadingIcon = { Icon(Icons.Outlined.Tab, contentDescription = null) },
+                        onClick = {
+                            onDismissOverflow()
+                            onOpenTabs()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.browser_clear_site_data)) },
+                        leadingIcon = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) },
+                        onClick = onClearSiteData
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Storage & Isolation Info") },
+                        leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null) },
+                        onClick = onShowStorageInfo
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = stringResource(R.string.browser_close_all_tabs),
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Outlined.DeleteSweep,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        },
+                        onClick = onRequestCloseAll
+                    )
+                }
+            }
+        }
+
+        if (addressError != null) {
+            Text(
+                text = addressError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("browser_address_error")
+            )
+        }
+    }
+}
+
+@Composable
+private fun BrowserBottomControlBar(
+    canGoBack: Boolean,
+    canGoForward: Boolean,
+    isLoading: Boolean,
+    hasActiveTab: Boolean,
+    tabCount: Int,
+    onBack: () -> Unit,
+    onForward: () -> Unit,
+    onReloadOrStop: () -> Unit,
+    onNewTab: () -> Unit,
+    onOpenTabs: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onBack,
+                enabled = canGoBack,
+                modifier = Modifier.testTag("browser_back_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.cd_browser_back)
+                )
+            }
+            IconButton(
+                onClick = onForward,
+                enabled = canGoForward,
+                modifier = Modifier.testTag("browser_forward_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = stringResource(R.string.cd_browser_forward)
+                )
+            }
+            IconButton(
+                onClick = onReloadOrStop,
+                enabled = hasActiveTab,
+                modifier = Modifier.testTag("browser_reload_stop_button")
+            ) {
+                Icon(
+                    imageVector = if (isLoading) Icons.Filled.Close else Icons.Filled.Refresh,
+                    contentDescription = if (isLoading) {
+                        stringResource(R.string.cd_browser_stop)
+                    } else {
+                        stringResource(R.string.cd_browser_reload)
+                    }
+                )
+            }
+            IconButton(
+                onClick = onNewTab,
+                modifier = Modifier.testTag("browser_new_tab_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = stringResource(R.string.cd_browser_new_tab)
+                )
+            }
+            IconButton(
+                onClick = onOpenTabs,
+                modifier = Modifier.testTag("browser_tabs_button")
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                ) {
+                    Text(
+                        text = tabCount.coerceAtMost(99).toString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowserErrorOverlay(
+    error: BrowserError,
+    canGoBack: Boolean,
+    onGoBack: () -> Unit,
+    onReload: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isSsl = error is BrowserError.SslError
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
+            .padding(24.dp)
+            .testTag("browser_error_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (isSsl) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline
+            )
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = if (isSsl) Icons.Outlined.GppBad else Icons.Outlined.PublicOff,
+                    contentDescription = null,
+                    tint = if (isSsl) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(40.dp)
+                )
+                Text(
+                    text = error.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
+                )
+                if (error.url.isNotBlank()) {
+                    Text(
+                        text = error.url,
+                        style = MonoCodeStyle,
+                        color = MaterialTheme.colorScheme.primary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = error.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                if (isSsl) {
+                    Text(
+                        text = stringResource(R.string.browser_ssl_blocked_body),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (canGoBack) {
+                        Button(
+                            onClick = onGoBack,
+                            modifier = Modifier.testTag("browser_error_go_back")
+                        ) {
+                            Text("Go Back Safely")
+                        }
+                    }
+                    if (!isSsl) {
+                        Button(
+                            onClick = onReload,
+                            modifier = Modifier.testTag("browser_error_reload")
+                        ) {
+                            Text("Reload")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("browser_error_dismiss")
+                        ) {
+                            Text("Dismiss")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

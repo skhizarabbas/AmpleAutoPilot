@@ -30,6 +30,9 @@ sealed interface AppRoute {
 
     @Serializable
     data object Settings : AppRoute
+
+    @Serializable
+    data class Browser(val sessionId: Long) : AppRoute
 }
 
 enum class TopLevelDestination(

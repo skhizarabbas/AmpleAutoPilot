@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">Ample AutoPilot</string>
     <string name="developer_name">Ample Tech</string>
-    <string name="phase_badge">PHASE 1 · FOUNDATION</string>
+    <string name="phase_badge">PHASE 2 · BROWSER RUNTIME</string>
 
     <!-- Navigation -->
     <string name="nav_dashboard">Dashboard</string>
@@ -85,4 +85,27 @@
     <string name="cd_edit_session">Edit session</string>
     <string name="cd_delete_session">Delete session</string>
     <string name="cd_dashboard_banner">Ample AutoPilot console header artwork</string>
+
+    <!-- Phase 2 Browser Runtime -->
+    <string name="browser_open_session">Launch Browser</string>
+    <string name="browser_address_placeholder">Enter https:// or domain…</string>
+    <string name="browser_tabs_title">Session Tabs</string>
+    <string name="browser_new_tab">New Tab</string>
+    <string name="browser_close_all_tabs">Close All Tabs</string>
+    <string name="browser_close_all_confirm_title">Close All Tabs?</string>
+    <string name="browser_close_all_confirm_body">This will close and remove all %1$d tab(s) from this session.</string>
+    <string name="browser_clear_site_data">Clear Shared Cookies &amp; Site Data</string>
+    <string name="browser_empty_tabs_title">No Open Tabs in This Session</string>
+    <string name="browser_empty_tabs_subtitle">Open a new tab to start browsing HTTP or HTTPS websites inside Ample AutoPilot.</string>
+    <string name="browser_ssl_blocked_title">Connection Blocked (SSL Error)</string>
+    <string name="browser_ssl_blocked_body">The website\'s security certificate could not be verified. Ample AutoPilot strictly blocks invalid certificates and does not bypass SSL validation.</string>
+    <string name="browser_storage_notice">Shared process WebView storage · Cookies and site data are not isolated across sessions.</string>
+    <string name="cd_browser_back">Go back</string>
+    <string name="cd_browser_forward">Go forward</string>
+    <string name="cd_browser_reload">Reload page</string>
+    <string name="cd_browser_stop">Stop loading</string>
+    <string name="cd_browser_new_tab">Create new tab</string>
+    <string name="cd_browser_tabs">Switch tabs</string>
+    <string name="cd_browser_menu">Browser options</string>
+    <string name="cd_browser_exit">Return to sessions</string>
 </resources>

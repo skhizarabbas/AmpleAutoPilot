@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Ample AutoPilot is a general-purpose mobile browser supporting user-initiated HTTP and HTTPS navigation.
+        - Cleartext HTTP is permitted so user-entered http:// endpoints can load (flagged clearly in UI).
+        - TLS certificate validation strictly uses system-trusted CAs; self-signed or untrusted CAs are never bypassed.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

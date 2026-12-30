@@ -12,6 +12,7 @@ import com.example.domain.model.ValidationResult
 import com.example.domain.repository.ProxyRepository
 import com.example.domain.repository.SessionRepository
 import com.example.domain.repository.SettingsRepository
+import com.example.engine.WebBrowserEngine
 import com.example.ui.state.UiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -37,7 +38,8 @@ data class SessionsScreenData(
 class SessionsViewModel(
     private val sessionRepository: SessionRepository,
     private val proxyRepository: ProxyRepository,
-    private val settingsRepository: SettingsRepository
+    private val settingsRepository: SettingsRepository,
+    private val webBrowserEngine: WebBrowserEngine? = null
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -170,6 +172,7 @@ class SessionsViewModel(
     fun deleteSession(session: BrowserSession) {
         viewModelScope.launch {
             runCatching {
+                webBrowserEngine?.releaseSession(session.id)
                 sessionRepository.deleteSession(session.id, session.name)
                 if (_expandedSessionId.value == session.id) {
                     _expandedSessionId.value = null
@@ -244,6 +247,7 @@ class SessionsViewModel(
     fun deleteTab(tab: SessionTab) {
         viewModelScope.launch {
             runCatching {
+                webBrowserEngine?.releaseTab(tab.id)
                 sessionRepository.deleteTab(tab.id)
             }.onSuccess {
                 _snackbarMessage.value = "Removed tab \"${tab.title}\"."
@@ -265,14 +269,16 @@ class SessionsViewModel(
         fun provideFactory(
             sessionRepository: SessionRepository,
             proxyRepository: ProxyRepository,
-            settingsRepository: SettingsRepository
+            settingsRepository: SettingsRepository,
+            webBrowserEngine: WebBrowserEngine? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 return SessionsViewModel(
                     sessionRepository = sessionRepository,
                     proxyRepository = proxyRepository,
-                    settingsRepository = settingsRepository
+                    settingsRepository = settingsRepository,
+                    webBrowserEngine = webBrowserEngine
                 ) as T
             }
         }

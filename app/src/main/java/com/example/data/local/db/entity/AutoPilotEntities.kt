@@ -34,6 +34,10 @@ data class BrowserSessionEntity(
     val notes: String = "",
     @ColumnInfo(name = "is_pinned", defaultValue = "0")
     val isPinned: Boolean = false,
+    @ColumnInfo(name = "active_tab_id")
+    val activeTabId: Long? = null,
+    @ColumnInfo(name = "last_opened_at_millis")
+    val lastOpenedAtMillis: Long? = null,
     @ColumnInfo(name = "created_at_millis")
     val createdAtMillis: Long = System.currentTimeMillis(),
     @ColumnInfo(name = "updated_at_millis")
@@ -63,6 +67,12 @@ data class SessionTabEntity(
     val sortOrder: Int = 0,
     @ColumnInfo(name = "is_active")
     val isActive: Boolean = false,
+    @ColumnInfo(name = "can_go_back", defaultValue = "0")
+    val canGoBack: Boolean = false,
+    @ColumnInfo(name = "can_go_forward", defaultValue = "0")
+    val canGoForward: Boolean = false,
+    @ColumnInfo(name = "last_visited_at_millis", defaultValue = "0")
+    val lastVisitedAtMillis: Long = 0L,
     @ColumnInfo(name = "created_at_millis")
     val createdAtMillis: Long = System.currentTimeMillis()
 )

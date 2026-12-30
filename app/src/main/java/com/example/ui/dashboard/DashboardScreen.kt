@@ -60,6 +60,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.ActivityLog
 import com.example.domain.model.ActivitySeverity
+import com.example.engine.EngineReadiness
 import com.example.engine.EngineStatus
 import com.example.ui.components.ErrorStateView
 import com.example.ui.components.LoadingStateView
@@ -543,11 +544,20 @@ private fun EngineStatusCard(status: EngineStatus) {
                         color = MaterialTheme.colorScheme.onSurface
                     )
                 }
+                val isReady = status.readiness == EngineReadiness.READY
                 StatusPill(
                     label = status.readiness.label,
-                    containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
-                    contentColor = MaterialTheme.colorScheme.tertiary,
-                    showDot = false
+                    containerColor = if (isReady) {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+                    } else {
+                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
+                    },
+                    contentColor = if (isReady) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        MaterialTheme.colorScheme.tertiary
+                    },
+                    showDot = isReady
                 )
             }
             Text(
@@ -556,7 +566,7 @@ private fun EngineStatusCard(status: EngineStatus) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "ID: ${status.engineId} · Isolation: ${if (status.supportsIsolation) "Active" else "Off"} · Fingerprint: ${if (status.supportsFingerprintProtection) "Active" else "Off"}",
+                text = "ID: ${status.engineId} · Storage: ${status.storageModel.label} · Isolation: ${if (status.supportsIsolation) "Active" else "Off"} · Fingerprint: ${if (status.supportsFingerprintProtection) "Active" else "Off"}",
                 style = MonoCodeStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
             )

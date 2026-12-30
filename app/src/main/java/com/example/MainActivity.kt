@@ -25,4 +25,9 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onPause() {
+        super.onPause()
+        (application as? AmpleAutoPilotApplication)?.container?.webBrowserEngine?.pauseEngine()
+    }
 }

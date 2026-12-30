@@ -2,6 +2,9 @@ package com.example.engine
 
 import com.example.domain.model.BrowserSession
 import com.example.domain.model.SessionTab
+import com.example.engine.browser.BrowserTabRuntimeState
+import com.example.engine.browser.ProfileStorageModel
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Decoupled contract for browser runtime implementations.
@@ -21,9 +24,50 @@ interface BrowserEngine {
     suspend fun releaseSession(sessionId: Long): EngineResult<Unit>
 }
 
+/**
+ * Extended Phase 2 runtime interface implemented by real interactive browser engines
+ * while keeping UI and ViewModels completely decoupled from Android WebView internals.
+ */
+interface WebBrowserEngine : BrowserEngine {
+    fun observeTabState(
+        tabId: Long,
+        sessionId: Long,
+        initialUrl: String = "about:blank",
+        initialTitle: String = "New Tab"
+    ): StateFlow<BrowserTabRuntimeState>
+
+    fun loadUrl(tabId: Long, rawUrl: String): EngineResult<String>
+
+    fun goBack(tabId: Long): EngineResult<Unit>
+
+    fun goForward(tabId: Long): EngineResult<Unit>
+
+    fun reload(tabId: Long): EngineResult<Unit>
+
+    fun stopLoading(tabId: Long): EngineResult<Unit>
+
+    fun dismissError(tabId: Long)
+
+    fun clearPendingDownload(tabId: Long)
+
+    fun releaseTab(tabId: Long)
+
+    fun pauseEngine()
+
+    fun resumeTab(tabId: Long)
+
+    fun configureLowMemoryMode(enabled: Boolean)
+
+    fun clearSharedBrowsingData(onComplete: (Boolean) -> Unit)
+
+    fun setMetadataPersistenceCallback(
+        callback: ((tabId: Long, title: String, url: String, canGoBack: Boolean, canGoForward: Boolean) -> Unit)?
+    )
+}
+
 enum class EngineReadiness(val label: String) {
     PLANNED_PHASE_2("Interface Only · Phase 2+"),
-    READY("Ready"),
+    READY("Active · Phase 2 Runtime"),
     DEGRADED("Degraded")
 }
 
@@ -33,7 +77,8 @@ data class EngineStatus(
     val readiness: EngineReadiness,
     val summary: String,
     val supportsIsolation: Boolean = false,
-    val supportsFingerprintProtection: Boolean = false
+    val supportsFingerprintProtection: Boolean = false,
+    val storageModel: ProfileStorageModel = ProfileStorageModel.UNINITIALIZED
 )
 
 sealed interface EngineResult<out T> {

@@ -6,6 +6,7 @@ import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import com.example.data.local.db.entity.ActivityLogEntity
 import com.example.data.local.db.entity.AppSettingsEntity
@@ -48,6 +49,9 @@ interface BrowserSessionDao {
     @Query("SELECT * FROM browser_sessions WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): BrowserSessionEntity?
 
+    @Query("SELECT * FROM browser_sessions WHERE id = :id LIMIT 1")
+    fun observeById(id: Long): Flow<BrowserSessionEntity?>
+
     @Query("SELECT COUNT(*) FROM browser_sessions")
     fun observeTotalCount(): Flow<Int>
 
@@ -66,6 +70,25 @@ interface BrowserSessionDao {
     @Query("UPDATE browser_sessions SET status = :status, updated_at_millis = :updatedAt WHERE id = :id")
     suspend fun updateStatus(id: Long, status: SessionStatus, updatedAt: Long)
 
+    @Query(
+        """
+        UPDATE browser_sessions
+        SET active_tab_id = :activeTabId,
+            last_opened_at_millis = :lastOpenedAt,
+            updated_at_millis = :updatedAt
+        WHERE id = :sessionId
+        """
+    )
+    suspend fun updateActiveTab(
+        sessionId: Long,
+        activeTabId: Long?,
+        lastOpenedAt: Long,
+        updatedAt: Long
+    )
+
+    @Query("UPDATE browser_sessions SET last_opened_at_millis = :lastOpenedAt, updated_at_millis = :updatedAt WHERE id = :sessionId")
+    suspend fun updateLastOpened(sessionId: Long, lastOpenedAt: Long, updatedAt: Long)
+
     @Query("DELETE FROM browser_sessions WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
@@ -74,6 +97,9 @@ interface BrowserSessionDao {
 interface SessionTabDao {
     @Query("SELECT * FROM session_tabs WHERE session_id = :sessionId ORDER BY sort_order ASC, created_at_millis ASC")
     fun observeTabsForSession(sessionId: Long): Flow<List<SessionTabEntity>>
+
+    @Query("SELECT * FROM session_tabs WHERE session_id = :sessionId ORDER BY sort_order ASC, created_at_millis ASC")
+    suspend fun getTabsForSessionOnce(sessionId: Long): List<SessionTabEntity>
 
     @Query("SELECT COUNT(*) FROM session_tabs")
     fun observeTotalTabCount(): Flow<Int>
@@ -87,8 +113,45 @@ interface SessionTabDao {
     @Update
     suspend fun update(entity: SessionTabEntity)
 
+    @Query("UPDATE session_tabs SET is_active = 0 WHERE session_id = :sessionId")
+    suspend fun clearActiveFlags(sessionId: Long)
+
+    @Query("UPDATE session_tabs SET is_active = 1 WHERE id = :tabId")
+    suspend fun markTabActive(tabId: Long)
+
+    @Transaction
+    suspend fun setActiveTabExclusive(sessionId: Long, tabId: Long?) {
+        clearActiveFlags(sessionId)
+        if (tabId != null) {
+            markTabActive(tabId)
+        }
+    }
+
+    @Query(
+        """
+        UPDATE session_tabs
+        SET title = :title,
+            url = :url,
+            can_go_back = :canGoBack,
+            can_go_forward = :canGoForward,
+            last_visited_at_millis = :lastVisitedAtMillis
+        WHERE id = :tabId
+        """
+    )
+    suspend fun updateTabNavigationState(
+        tabId: Long,
+        title: String,
+        url: String,
+        canGoBack: Boolean,
+        canGoForward: Boolean,
+        lastVisitedAtMillis: Long
+    )
+
     @Query("DELETE FROM session_tabs WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM session_tabs WHERE session_id = :sessionId")
+    suspend fun deleteAllTabsForSession(sessionId: Long)
 }
 
 @Dao

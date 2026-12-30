@@ -1,4 +1,4 @@
-# Ample AutoPilot Mobile — Phase 1 Foundation
+# Ample AutoPilot Mobile — Phase 2 (Real Browser Runtime & Session Management)
 
 **Developer:** Ample Tech  
 **Platform:** Android (Kotlin · Jetpack Compose · Material 3 · Min SDK 24 · Target SDK 36)  
@@ -6,73 +6,45 @@
 
 ---
 
-## Phase 1 Scope & Honesty Guarantee
+## What's Implemented
 
-Phase 1 delivers the offline-first application foundation, local Room persistence, Jetpack DataStore preferences, WorkManager maintenance scheduling, decoupled engine interfaces, dark-themed telemetry UI, unit/database tests, and CI workflow:
+### Phase 1 Foundation (Preserved)
+- Dark-themed Obsidian/Cyan/Emerald telemetry dashboard and 5-tab adaptive navigation (`Dashboard`, `Sessions`, `Proxies`, `Automation`, `Settings`) with state restoration.
+- Offline-first Room persistence across all 6 entities (`BrowserSession`, `SessionTab`, `ProxyProfile`, `AutomationSchedule`, `ActivityLog`, `AppSettings`).
+- Jetpack DataStore user preferences and battery-safe 24h WorkManager log-pruning maintenance.
+- Decoupled `BrowserEngine` and `ProxyEngine` contracts (`ProxyEngine` remains Phase 1 configuration registry only).
 
-- **Decoupled Engine Boundaries (`com.example.engine`)**: `BrowserEngine` and `ProxyEngine` interfaces are strictly separated from Jetpack Compose UI and ViewModels for future Phase 2+ runtime and VPN/proxy transport integration.
-- **No Unimplemented Claims**: Phase 1 does **not** perform proxy isolation, traffic routing, browser fingerprint modification, or automated browser execution. All UI notices and engine status cards accurately report Phase 1 boundaries.
-- **Mid-Range Device Optimization**: Built for smooth performance on devices such as the Redmi Note 14 with offline-first SQLite queries, reactive `Flow` scoping (`WhileSubscribed(5000)`), battery-safe 24-hour WorkManager constraints, and a configurable Low-Memory Device Profile in Settings.
-
----
-
-## Architecture Overview
-
-```text
-app/src/main/java/com/example/
-├── AmpleAutoPilotApplication.kt    # Initializes manual DI AppContainer & WorkManager sync
-├── MainActivity.kt                 # Edge-to-edge dark Material 3 host activity
-├── di/AppContainer.kt              # Constructor-injection dependency graph
-├── domain/
-│   ├── model/                      # Domain entities & InputValidator
-│   └── repository/                 # Repository interfaces
-├── engine/
-│   ├── BrowserEngine.kt            # Decoupled browser runtime interface
-│   ├── ProxyEngine.kt              # Decoupled proxy/VPN transport interface
-│   └── Phase1EngineStubs.kt        # Honest Phase 1 contract adapters
-├── data/
-│   ├── local/db/                   # AmpleAutoPilotDatabase (v2), 6 Entities, 6 DAOs, MIGRATION_1_2
-│   ├── local/datastore/            # UserPreferencesDataStore
-│   ├── mapper/                     # Entity <-> Domain mappers
-│   └── repository/                 # Offline Room + DataStore repository implementations
-├── work/
-│   ├── MaintenanceWorker.kt        # Local ActivityLog retention pruning worker
-│   └── MaintenanceScheduler.kt     # Battery-safe WorkManager scheduler
-└── ui/
-    ├── theme/                      # Dark Obsidian/Cyan/Emerald M3 theme & bundled fonts
-    ├── navigation/                 # @Serializable Navigation Compose routes & state restoration
-    ├── dashboard/                  # Telemetry dashboard, KPI cards, engine status, activity feed
-    ├── sessions/                   # Session CRUD, search, status filters, pinning, saved tabs
-    ├── proxies/                    # Local ProxyProfile configuration registry
-    ├── automation/                 # WorkManager maintenance + local AutomationSchedule registry
-    └── settings/                   # DataStore + Room preferences & device optimization controls
-```
+### Phase 2 Browser Runtime & Tabs
+- **Decoupled Android WebView Engine (`com.example.engine.webview.AndroidWebViewBrowserEngine`)**:
+  - Real HTTP/HTTPS website rendering embedded via `AndroidBrowserViewportHost` (zero `WebView`/`WebSettings` coupling inside ViewModels or Compose screens).
+  - Pure-Kotlin `BrowserUrlValidator` normalizing valid HTTP/HTTPS/about:blank URLs and blocking unsafe schemes (`javascript:`, `file:`, `content:`, `data:`, `intent:`).
+  - Back, forward, reload, stop, page loading progress, live page title & URL tracking, and Android system Back handling.
+  - Hardened security defaults: strict SSL error cancellation (`handler.cancel()`—never bypassed), `setWebContentsDebuggingEnabled(BuildConfig.DEBUG)`, zero JavaScript bridges (`addJavascriptInterface`), blocked file/content/mixed-content access, and user-confirmed safe downloads via Android `DownloadManager`.
+  - Memory-leak-free lifecycle: `MutableContextWrapper(applicationContext)` prevents `Activity` retention, bounded LRU live-WebView pool (3 in standard mode, 1 in Low-Memory Mode) with `Bundle` state save/restore for mid-range devices (e.g., Redmi Note 14).
+- **Tabs & Session Persistence (Room v3 via `MIGRATION_2_3`)**:
+  - Create tabs, switch tabs via bottom sheet, close individual tabs (auto-selecting adjacent tab), and close all tabs with confirmation dialog.
+  - Persists active tab (`active_tab_id`), session recency (`last_opened_at_millis`), and tab URL/title/navigation metadata (`can_go_back`, `can_go_forward`, `last_visited_at_millis`) across process recreation.
+- **Profile Storage & Isolation Transparency**:
+  - Full architectural evaluation documented in [`docs/PROFILE_ISOLATION_RESEARCH.md`](docs/PROFILE_ISOLATION_RESEARCH.md).
+  - Honestly reports `Shared Process Storage` (`supportsIsolation = false`) and provides a real **Clear Shared Cookies & Site Data** action.
 
 ---
 
-## Room Database Schema (Version 2)
+## Room Database Migrations
 
-Six local entities are persisted in `ample_autopilot.db`:
-1. `browser_sessions` (`BrowserSessionEntity`)
-2. `session_tabs` (`SessionTabEntity` — FK `CASCADE` to `browser_sessions`)
-3. `proxy_profiles` (`ProxyProfileEntity`)
-4. `automation_schedules` (`AutomationScheduleEntity` — FK `SET_NULL` to `browser_sessions`)
-5. `activity_logs` (`ActivityLogEntity`)
-6. `app_settings` (`AppSettingsEntity`)
-
-### Migrations
-- **`MIGRATION_1_2`** (`DatabaseMigrations.kt`): Non-destructively adds `profile_group` (`TEXT NOT NULL DEFAULT 'Default'`), `is_pinned` (`INTEGER NOT NULL DEFAULT 0`), and `index_browser_sessions_is_pinned` to `browser_sessions`.
+1. **`MIGRATION_1_2`** (Phase 1): Adds `profile_group`, `is_pinned`, and `index_browser_sessions_is_pinned` to `browser_sessions`.
+2. **`MIGRATION_2_3`** (Phase 2): Adds `active_tab_id` and `last_opened_at_millis` to `browser_sessions`, plus `can_go_back`, `can_go_forward`, and `last_visited_at_millis` to `session_tabs`.
 
 ---
 
 ## Building & Testing
 
 ```bash
-# Run JVM unit tests and Robolectric Room database + migration tests
+# Run all JVM unit tests and Robolectric Room migration + WebView tests
 ./gradlew :app:testDebugUnitTest
 
 # Build Debug APK
 ./gradlew :app:assembleDebug
 ```
 
-GitHub Actions automatically runs tests and uploads the Debug APK artifact via `.github/workflows/android-debug-apk.yml`.
+GitHub Actions automatically runs tests and uploads the Debug APK via `.github/workflows/android-debug-apk.yml`.

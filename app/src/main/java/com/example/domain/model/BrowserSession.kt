@@ -29,6 +29,8 @@ data class BrowserSession(
     val notes: String = "",
     val isPinned: Boolean = false,
     val tabCount: Int = 0,
+    val activeTabId: Long? = null,
+    val lastOpenedAtMillis: Long? = null,
     val createdAtMillis: Long = System.currentTimeMillis(),
     val updatedAtMillis: Long = System.currentTimeMillis()
 )
@@ -40,6 +42,9 @@ data class SessionTab(
     val url: String,
     val sortOrder: Int = 0,
     val isActive: Boolean = false,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val lastVisitedAtMillis: Long = 0L,
     val createdAtMillis: Long = System.currentTimeMillis()
 )
 

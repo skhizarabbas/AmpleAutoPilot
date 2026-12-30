@@ -150,8 +150,14 @@ class SessionsViewModelTest {
                 }
             }
 
+        override fun observeSessionById(sessionId: Long): Flow<BrowserSession?> =
+            sessions.map { list -> list.firstOrNull { it.id == sessionId } }
+
         override fun observeTabsForSession(sessionId: Long): Flow<List<SessionTab>> =
             tabs.map { list -> list.filter { it.sessionId == sessionId } }
+
+        override suspend fun getTabsForSessionOnce(sessionId: Long): List<SessionTab> =
+            tabs.value.filter { it.sessionId == sessionId }
 
         override suspend fun getSessionById(id: Long): BrowserSession? =
             sessions.value.firstOrNull { it.id == id }
@@ -187,6 +193,37 @@ class SessionsViewModelTest {
         override suspend fun deleteTab(tabId: Long) {
             tabs.value = tabs.value.filterNot { it.id == tabId }
         }
+
+        override suspend fun setActiveTab(sessionId: Long, tabId: Long?) {
+            sessions.value = sessions.value.map { if (it.id == sessionId) it.copy(activeTabId = tabId) else it }
+        }
+
+        override suspend fun updateTabMetadata(
+            tabId: Long,
+            title: String,
+            url: String,
+            canGoBack: Boolean,
+            canGoForward: Boolean
+        ) {
+            tabs.value = tabs.value.map {
+                if (it.id == tabId) it.copy(title = title, url = url, canGoBack = canGoBack, canGoForward = canGoForward)
+                else it
+            }
+        }
+
+        override suspend fun closeTabAndSelectNext(sessionId: Long, tabId: Long): Long? {
+            tabs.value = tabs.value.filterNot { it.id == tabId }
+            val nextId = tabs.value.firstOrNull { it.sessionId == sessionId }?.id
+            setActiveTab(sessionId, nextId)
+            return nextId
+        }
+
+        override suspend fun closeAllTabs(sessionId: Long) {
+            tabs.value = tabs.value.filterNot { it.sessionId == sessionId }
+            setActiveTab(sessionId, null)
+        }
+
+        override suspend fun markSessionOpened(sessionId: Long) = Unit
     }
 
     private class FakeProxyRepository : ProxyRepository {

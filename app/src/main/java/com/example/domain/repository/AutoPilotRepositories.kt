@@ -13,7 +13,9 @@ import kotlinx.coroutines.flow.Flow
 
 interface SessionRepository {
     fun observeSessions(query: String = "", statusFilter: SessionStatus? = null): Flow<List<BrowserSession>>
+    fun observeSessionById(sessionId: Long): Flow<BrowserSession?>
     fun observeTabsForSession(sessionId: Long): Flow<List<SessionTab>>
+    suspend fun getTabsForSessionOnce(sessionId: Long): List<SessionTab>
     suspend fun getSessionById(id: Long): BrowserSession?
     suspend fun createSession(session: BrowserSession): Long
     suspend fun updateSession(session: BrowserSession)
@@ -22,6 +24,17 @@ interface SessionRepository {
     suspend fun updateStatus(sessionId: Long, status: SessionStatus)
     suspend fun addTab(tab: SessionTab): Long
     suspend fun deleteTab(tabId: Long)
+    suspend fun setActiveTab(sessionId: Long, tabId: Long?)
+    suspend fun updateTabMetadata(
+        tabId: Long,
+        title: String,
+        url: String,
+        canGoBack: Boolean,
+        canGoForward: Boolean
+    )
+    suspend fun closeTabAndSelectNext(sessionId: Long, tabId: Long): Long?
+    suspend fun closeAllTabs(sessionId: Long)
+    suspend fun markSessionOpened(sessionId: Long)
 }
 
 interface ProxyRepository {

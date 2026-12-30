@@ -18,6 +18,7 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -33,9 +34,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
 import com.example.di.AppContainer
 import com.example.ui.automation.AutomationScreen
 import com.example.ui.automation.AutomationViewModel
+import com.example.ui.browser.BrowserScreen
+import com.example.ui.browser.BrowserViewModel
 import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.dashboard.DashboardViewModel
 import com.example.ui.navigation.AppRoute
@@ -55,6 +59,7 @@ fun AmpleAutoPilotApp(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
+    val isInBrowserRoute = currentDestination?.hasRoute(AppRoute.Browser::class) == true
     var openCreateSessionRequested by rememberSaveable { mutableStateOf(false) }
 
     val dashboardViewModel: DashboardViewModel = viewModel(
@@ -69,7 +74,8 @@ fun AmpleAutoPilotApp(
         factory = SessionsViewModel.provideFactory(
             sessionRepository = container.sessionRepository,
             proxyRepository = container.proxyRepository,
-            settingsRepository = container.settingsRepository
+            settingsRepository = container.settingsRepository,
+            webBrowserEngine = container.webBrowserEngine
         )
     )
     val proxiesViewModel: ProxiesViewModel = viewModel(
@@ -107,7 +113,7 @@ fun AmpleAutoPilotApp(
     }
 
     var appliedStartupPreference by rememberSaveable { mutableStateOf(false) }
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
         if (!appliedStartupPreference) {
             appliedStartupPreference = true
             val startupKey = runCatching {
@@ -126,9 +132,9 @@ fun AmpleAutoPilotApp(
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
-            contentWindowInsets = WindowInsets.safeDrawing,
+            contentWindowInsets = if (isInBrowserRoute) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
             bottomBar = {
-                if (!useNavigationRail) {
+                if (!useNavigationRail && !isInBrowserRoute) {
                     NavigationBar(
                         containerColor = MaterialTheme.colorScheme.surface,
                         tonalElevation = 0.dp
@@ -171,7 +177,7 @@ fun AmpleAutoPilotApp(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (useNavigationRail) {
+                if (useNavigationRail && !isInBrowserRoute) {
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight(),
                         containerColor = MaterialTheme.colorScheme.surface
@@ -225,7 +231,10 @@ fun AmpleAutoPilotApp(
                         SessionsScreen(
                             viewModel = sessionsViewModel,
                             openCreateInitially = openCreateSessionRequested,
-                            onConsumeCreateRequest = { openCreateSessionRequested = false }
+                            onConsumeCreateRequest = { openCreateSessionRequested = false },
+                            onLaunchSession = { sessionId ->
+                                navController.navigate(AppRoute.Browser(sessionId = sessionId))
+                            }
                         )
                     }
                     composable<AppRoute.Proxies> {
@@ -236,6 +245,24 @@ fun AmpleAutoPilotApp(
                     }
                     composable<AppRoute.Settings> {
                         SettingsScreen(viewModel = settingsViewModel)
+                    }
+                    composable<AppRoute.Browser> { entry ->
+                        val route = entry.toRoute<AppRoute.Browser>()
+                        val browserViewModel: BrowserViewModel = viewModel(
+                            key = "browser_session_${route.sessionId}",
+                            factory = BrowserViewModel.provideFactory(
+                                sessionId = route.sessionId,
+                                sessionRepository = container.sessionRepository,
+                                settingsRepository = container.settingsRepository,
+                                activityLogRepository = container.activityLogRepository,
+                                browserEngine = container.webBrowserEngine
+                            )
+                        )
+                        BrowserScreen(
+                            viewModel = browserViewModel,
+                            viewportHost = container.browserViewportHost,
+                            onExitBrowser = { navController.popBackStack() }
+                        )
                     }
                 }
             }

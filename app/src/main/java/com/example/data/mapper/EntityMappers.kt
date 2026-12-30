@@ -27,6 +27,8 @@ fun BrowserSessionEntity.toDomain(tabCount: Int = 0): BrowserSession = BrowserSe
     notes = notes,
     isPinned = isPinned,
     tabCount = tabCount,
+    activeTabId = activeTabId,
+    lastOpenedAtMillis = lastOpenedAtMillis,
     createdAtMillis = createdAtMillis,
     updatedAtMillis = updatedAtMillis
 )
@@ -41,6 +43,8 @@ fun BrowserSession.toEntity(): BrowserSessionEntity = BrowserSessionEntity(
     status = status,
     notes = notes.trim(),
     isPinned = isPinned,
+    activeTabId = activeTabId,
+    lastOpenedAtMillis = lastOpenedAtMillis,
     createdAtMillis = createdAtMillis,
     updatedAtMillis = updatedAtMillis
 )
@@ -52,6 +56,9 @@ fun SessionTabEntity.toDomain(): SessionTab = SessionTab(
     url = url,
     sortOrder = sortOrder,
     isActive = isActive,
+    canGoBack = canGoBack,
+    canGoForward = canGoForward,
+    lastVisitedAtMillis = lastVisitedAtMillis,
     createdAtMillis = createdAtMillis
 )
 
@@ -62,6 +69,9 @@ fun SessionTab.toEntity(): SessionTabEntity = SessionTabEntity(
     url = url.trim(),
     sortOrder = sortOrder,
     isActive = isActive,
+    canGoBack = canGoBack,
+    canGoForward = canGoForward,
+    lastVisitedAtMillis = lastVisitedAtMillis,
     createdAtMillis = createdAtMillis
 )
 

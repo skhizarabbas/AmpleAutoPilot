@@ -27,10 +27,13 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material.icons.outlined.WebAsset
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -75,6 +78,7 @@ fun SessionsScreen(
     viewModel: SessionsViewModel,
     openCreateInitially: Boolean,
     onConsumeCreateRequest: () -> Unit,
+    onLaunchSession: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -261,6 +265,7 @@ fun SessionsScreen(
                                     compact = data.compactCards,
                                     isExpanded = isExpanded,
                                     tabs = tabs,
+                                    onLaunch = { onLaunchSession(session.id) },
                                     onToggleExpand = { viewModel.toggleExpandedSession(session.id) },
                                     onTogglePin = { viewModel.togglePin(session) },
                                     onCycleStatus = { viewModel.cycleStatus(session) },
@@ -382,6 +387,7 @@ private fun SessionCard(
     compact: Boolean,
     isExpanded: Boolean,
     tabs: List<SessionTab>,
+    onLaunch: () -> Unit,
     onToggleExpand: () -> Unit,
     onTogglePin: () -> Unit,
     onCycleStatus: () -> Unit,
@@ -541,8 +547,25 @@ private fun SessionCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    Button(
+                        onClick = onLaunch,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("launch_session_${session.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.OpenInBrowser,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Open")
+                    }
                     TextButton(
                         onClick = onToggleExpand,
                         modifier = Modifier.testTag("toggle_tabs_${session.id}")
@@ -552,14 +575,8 @@ private fun SessionCard(
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(2.dp))
                         Text("Tabs (${session.tabCount})")
-                    }
-                    TextButton(
-                        onClick = onCycleStatus,
-                        modifier = Modifier.testTag("cycle_status_${session.id}")
-                    ) {
-                        Text("Cycle Status")
                     }
                 }
 
@@ -585,6 +602,20 @@ private fun SessionCard(
                             tint = MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(20.dp)
                         )
+                    }
+                }
+            }
+
+            if (!compact) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    TextButton(
+                        onClick = onCycleStatus,
+                        modifier = Modifier.testTag("cycle_status_${session.id}")
+                    ) {
+                        Text("Cycle Status (${session.status.label})")
                     }
                 }
             }

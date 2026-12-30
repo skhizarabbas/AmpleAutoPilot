@@ -40,8 +40,21 @@ class RoomSessionRepository(
             .map { rows -> rows.map { it.toDomain() } }
     }
 
+    override fun observeSessionById(sessionId: Long): Flow<BrowserSession?> {
+        return combine(
+            sessionDao.observeById(sessionId),
+            tabDao.observeTabsForSession(sessionId)
+        ) { entity, tabs ->
+            entity?.toDomain(tabs.size)
+        }
+    }
+
     override fun observeTabsForSession(sessionId: Long): Flow<List<SessionTab>> {
         return tabDao.observeTabsForSession(sessionId).map { list -> list.map { it.toDomain() } }
+    }
+
+    override suspend fun getTabsForSessionOnce(sessionId: Long): List<SessionTab> {
+        return tabDao.getTabsForSessionOnce(sessionId).map { it.toDomain() }
     }
 
     override suspend fun getSessionById(id: Long): BrowserSession? {
@@ -59,15 +72,22 @@ class RoomSessionRepository(
             ).toEntity()
         )
         // Seed an initial primary tab matching the session's start URL
-        tabDao.insert(
+        val initialTabId = tabDao.insert(
             SessionTab(
                 sessionId = id,
                 title = session.name.trim(),
                 url = session.startUrl.trim(),
                 sortOrder = 0,
                 isActive = true,
+                lastVisitedAtMillis = now,
                 createdAtMillis = now
             ).toEntity()
+        )
+        sessionDao.updateActiveTab(
+            sessionId = id,
+            activeTabId = initialTabId,
+            lastOpenedAt = now,
+            updatedAt = now
         )
         activityLogRepository.log(
             category = "SESSION",
@@ -107,13 +127,19 @@ class RoomSessionRepository(
     }
 
     override suspend fun addTab(tab: SessionTab): Long {
+        val now = System.currentTimeMillis()
         val existingCount = tabDao.countTabsForSession(tab.sessionId)
         val id = tabDao.insert(
             tab.copy(
                 sortOrder = existingCount,
-                createdAtMillis = System.currentTimeMillis()
+                lastVisitedAtMillis = now,
+                createdAtMillis = now
             ).toEntity()
         )
+        if (tab.isActive || existingCount == 0) {
+            tabDao.setActiveTabExclusive(tab.sessionId, id)
+            sessionDao.updateActiveTab(tab.sessionId, id, now, now)
+        }
         activityLogRepository.log(
             category = "TAB",
             message = "Added tab \"${tab.title.trim()}\" to session #${tab.sessionId}"
@@ -127,6 +153,68 @@ class RoomSessionRepository(
             category = "TAB",
             message = "Removed saved tab #$tabId"
         )
+    }
+
+    override suspend fun setActiveTab(sessionId: Long, tabId: Long?) {
+        val now = System.currentTimeMillis()
+        tabDao.setActiveTabExclusive(sessionId, tabId)
+        sessionDao.updateActiveTab(sessionId, tabId, now, now)
+    }
+
+    override suspend fun updateTabMetadata(
+        tabId: Long,
+        title: String,
+        url: String,
+        canGoBack: Boolean,
+        canGoForward: Boolean
+    ) {
+        tabDao.updateTabNavigationState(
+            tabId = tabId,
+            title = title.trim().ifEmpty { url },
+            url = url.trim(),
+            canGoBack = canGoBack,
+            canGoForward = canGoForward,
+            lastVisitedAtMillis = System.currentTimeMillis()
+        )
+    }
+
+    override suspend fun closeTabAndSelectNext(sessionId: Long, tabId: Long): Long? {
+        val existing = tabDao.getTabsForSessionOnce(sessionId)
+        val index = existing.indexOfFirst { it.id == tabId }
+        tabDao.deleteById(tabId)
+
+        val remaining = existing.filterNot { it.id == tabId }
+        val nextActiveId = when {
+            remaining.isEmpty() -> null
+            index <= 0 -> remaining.first().id
+            index >= remaining.size -> remaining.last().id
+            else -> remaining[index].id
+        }
+
+        val now = System.currentTimeMillis()
+        tabDao.setActiveTabExclusive(sessionId, nextActiveId)
+        sessionDao.updateActiveTab(sessionId, nextActiveId, now, now)
+        activityLogRepository.log(
+            category = "TAB",
+            message = "Closed tab #$tabId in session #$sessionId"
+        )
+        return nextActiveId
+    }
+
+    override suspend fun closeAllTabs(sessionId: Long) {
+        val now = System.currentTimeMillis()
+        tabDao.deleteAllTabsForSession(sessionId)
+        sessionDao.updateActiveTab(sessionId, null, now, now)
+        activityLogRepository.log(
+            category = "TAB",
+            message = "Closed all tabs in session #$sessionId",
+            severity = ActivitySeverity.WARNING
+        )
+    }
+
+    override suspend fun markSessionOpened(sessionId: Long) {
+        val now = System.currentTimeMillis()
+        sessionDao.updateLastOpened(sessionId, now, now)
     }
 }
 

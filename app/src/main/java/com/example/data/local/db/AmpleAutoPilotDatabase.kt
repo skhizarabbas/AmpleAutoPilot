@@ -27,7 +27,7 @@ import com.example.data.local.db.entity.SessionTabEntity
         ActivityLogEntity::class,
         AppSettingsEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(Converters::class)

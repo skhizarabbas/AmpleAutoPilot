@@ -234,15 +234,15 @@ fun SettingsScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "Phase 1 Foundation · Offline-First Architecture · Zero Mandatory Cloud Backend",
+                                        text = "Phase 2 Browser Runtime · Offline-First Architecture · Zero Mandatory Cloud Backend",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "BrowserEngine: ${data.browserEngineStatus.readiness.label}",
+                                        text = "BrowserEngine: ${data.browserEngineStatus.readiness.label} (${data.browserEngineStatus.storageModel.label})",
                                         style = MonoCodeStyle,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MaterialTheme.colorScheme.secondary
                                     )
                                     Text(
                                         text = "ProxyEngine: ${data.proxyEngineStatus.readiness.label}",
@@ -250,7 +250,7 @@ fun SettingsScreen(
                                         color = MaterialTheme.colorScheme.tertiary
                                     )
                                     Text(
-                                        text = "Schema: Room v2 (MIGRATION_1_2) · Min SDK 24 · Target SDK 36",
+                                        text = "Schema: Room v3 (MIGRATION_1_2, MIGRATION_2_3) · Min SDK 24 · Target SDK 36",
                                         style = MonoCodeStyle,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

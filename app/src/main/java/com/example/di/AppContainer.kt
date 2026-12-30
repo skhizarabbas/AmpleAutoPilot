@@ -78,7 +78,14 @@ class AppContainer(context: Context) {
         )
     }
 
-    val browserEngine: BrowserEngine by lazy { Phase1BrowserEngineAdapter() }
+    val webViewEngine: com.example.engine.webview.AndroidWebViewBrowserEngine by lazy {
+        com.example.engine.webview.AndroidWebViewBrowserEngine(appContext)
+    }
+
+    val browserEngine: BrowserEngine get() = webViewEngine
+    val webBrowserEngine: com.example.engine.WebBrowserEngine get() = webViewEngine
+    val browserViewportHost: com.example.engine.webview.AndroidBrowserViewportHost get() = webViewEngine
+
     val proxyEngine: ProxyEngine by lazy { Phase1ProxyEngineAdapter() }
 
     val maintenanceScheduler: MaintenanceScheduler by lazy {
