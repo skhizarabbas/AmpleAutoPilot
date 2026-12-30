@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ample AutoPilot</string>
+    <string name="developer_name">Ample Tech</string>
+    <string name="phase_badge">PHASE 1 · FOUNDATION</string>
+
+    <!-- Navigation -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_sessions">Sessions</string>
+    <string name="nav_proxies">Proxies</string>
+    <string name="nav_automation">Automation</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Dashboard -->
+    <string name="dashboard_title">Ample AutoPilot</string>
+    <string name="dashboard_subtitle">Offline-First Session &amp; Automation Console</string>
+    <string name="dashboard_kpi_sessions">Sessions</string>
+    <string name="dashboard_kpi_active">Active</string>
+    <string name="dashboard_kpi_tabs">Saved Tabs</string>
+    <string name="dashboard_kpi_proxies">Proxies</string>
+    <string name="dashboard_kpi_schedules">Schedules</string>
+    <string name="dashboard_engine_status_title">Engine Architecture Status</string>
+    <string name="dashboard_quick_actions">Quick Actions</string>
+    <string name="dashboard_recent_activity">Recent Activity</string>
+    <string name="dashboard_no_activity">No local activity recorded yet.</string>
+    <string name="dashboard_action_new_session">New Session</string>
+    <string name="dashboard_action_open_sessions">Manage Sessions</string>
+    <string name="dashboard_action_open_proxies">Proxy Registry</string>
+    <string name="dashboard_action_run_maintenance">Run DB Cleanup</string>
+
+    <!-- Sessions -->
+    <string name="sessions_title">Browser Sessions</string>
+    <string name="sessions_search_placeholder">Search sessions, URLs, or groups…</string>
+    <string name="sessions_filter_all">All</string>
+    <string name="sessions_filter_active">Active</string>
+    <string name="sessions_filter_paused">Paused</string>
+    <string name="sessions_filter_archived">Archived</string>
+    <string name="sessions_empty_title">No Browser Sessions Yet</string>
+    <string name="sessions_empty_subtitle">Create your first session container to organize workspaces, tabs, and future engine bindings.</string>
+    <string name="sessions_search_empty_title">No Matching Sessions</string>
+    <string name="sessions_search_empty_subtitle">Try a different keyword or clear the active status filter.</string>
+    <string name="sessions_create_button">Create Session</string>
+    <string name="sessions_edit_title">Edit Session</string>
+    <string name="sessions_create_title">New Browser Session</string>
+    <string name="sessions_delete_confirm_title">Delete Session?</string>
+    <string name="sessions_delete_confirm_body">This permanently removes \"%1$s\" and all of its saved tabs from local storage.</string>
+    <string name="sessions_tabs_section">Saved Tabs (%1$d)</string>
+    <string name="sessions_add_tab">Add Tab</string>
+
+    <!-- Proxies -->
+    <string name="proxies_title">Proxy Registry</string>
+    <string name="proxies_phase1_banner_title">Phase 1 Scope Notice</string>
+    <string name="proxies_phase1_banner_body">ProxyEngine is defined as a decoupled interface for future integration. Proxy isolation, traffic routing, and browser fingerprint protection are not implemented in Phase 1. Profiles saved here are stored locally in Room for workspace preparation.</string>
+    <string name="proxies_empty_title">No Proxy Profiles</string>
+    <string name="proxies_empty_subtitle">Store host, port, and protocol metadata locally so sessions are ready when ProxyEngine is implemented in a future phase.</string>
+    <string name="proxies_create_button">Add Profile</string>
+
+    <!-- Automation -->
+    <string name="automation_title">Automation &amp; Maintenance</string>
+    <string name="automation_phase1_banner_title">Phase 1 Scope Notice</string>
+    <string name="automation_phase1_banner_body">Automation schedules are persisted locally in Room to validate data models and planning workflows. Browser task execution is deferred to Phase 2. Local database maintenance via WorkManager is active below.</string>
+    <string name="automation_workmanager_title">Local WorkManager Maintenance</string>
+    <string name="automation_empty_title">No Automation Schedules</string>
+    <string name="automation_empty_subtitle">Define scheduled workspace plans in Room so they are ready for future BrowserEngine integration.</string>
+    <string name="automation_create_button">New Schedule</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_section_workspace">Workspace Preferences</string>
+    <string name="settings_section_performance">Device Performance</string>
+    <string name="settings_section_maintenance">Storage &amp; Maintenance</string>
+    <string name="settings_section_about">Architecture &amp; About</string>
+
+    <!-- Common -->
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_clear">Clear</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_search_clear">Clear search query</string>
+    <string name="cd_pin_session">Toggle pin session</string>
+    <string name="cd_edit_session">Edit session</string>
+    <string name="cd_delete_session">Delete session</string>
+    <string name="cd_dashboard_banner">Ample AutoPilot console header artwork</string>
+</resources>
