@@ -80,7 +80,7 @@ enum class ProfileStorageModel(val label: String, val summary: String) {
         summary = "Android WebView shares CookieManager and WebStorage across a single app process. Sessions are NOT isolated."
     ),
     ISOLATED_CONTAINER(
-        label = "Isolated Profile Container",
-        summary = "Dedicated per-profile storage and cookie jar."
+        label = "Isolated Profile Storage",
+        summary = "Dedicated AndroidX WebKit Profile per session isolating cookies, localStorage, IndexedDB, and site cache. Does not isolate IP/proxy or browser fingerprint."
     )
 }

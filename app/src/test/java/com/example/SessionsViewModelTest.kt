@@ -224,6 +224,20 @@ class SessionsViewModelTest {
         }
 
         override suspend fun markSessionOpened(sessionId: Long) = Unit
+
+        override suspend fun updateSessionProfileMetadata(
+            sessionId: Long,
+            profileName: String,
+            storageMode: String
+        ) {
+            sessions.value = sessions.value.map {
+                if (it.id == sessionId) {
+                    it.copy(webkitProfileName = profileName, storageMode = storageMode)
+                } else {
+                    it
+                }
+            }
+        }
     }
 
     private class FakeProxyRepository : ProxyRepository {

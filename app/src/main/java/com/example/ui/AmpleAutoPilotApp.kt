@@ -75,7 +75,8 @@ fun AmpleAutoPilotApp(
             sessionRepository = container.sessionRepository,
             proxyRepository = container.proxyRepository,
             settingsRepository = container.settingsRepository,
-            webBrowserEngine = container.webBrowserEngine
+            webBrowserEngine = container.webBrowserEngine,
+            activityLogRepository = container.activityLogRepository
         )
     )
     val proxiesViewModel: ProxiesViewModel = viewModel(

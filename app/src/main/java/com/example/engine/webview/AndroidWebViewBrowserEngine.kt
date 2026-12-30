@@ -20,7 +20,13 @@ import com.example.engine.browser.BrowserTabStateStore
 import com.example.engine.browser.BrowserUrlValidator
 import com.example.engine.browser.ProfileStorageModel
 import com.example.engine.browser.UrlValidationResult
+import com.example.engine.profile.AndroidXWebKitProfileBridge
+import com.example.engine.profile.ProfileOperationResult
+import com.example.engine.profile.ProfileStorageStatus
+import com.example.engine.profile.WebKitProfileBridge
+import com.example.engine.profile.WebKitProfileNaming
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android View-hosting bridge so Compose UI can embed a browser viewport
@@ -32,26 +38,34 @@ interface AndroidBrowserViewportHost {
         tabId: Long,
         sessionId: Long,
         initialUrl: String,
-        initialTitle: String
+        initialTitle: String,
+        profileName: String? = null
     ): View
 
     fun detachViewportView(view: View)
 }
 
 /**
- * Concrete Phase 2 BrowserEngine built on Android System WebView.
+ * Concrete Phase 2/3 BrowserEngine built on Android System WebView + AndroidX WebKit Multi-Profile.
  *
  * Key architectural properties:
  * - Strictly decoupled from Jetpack Compose UI and ViewModels.
- * - Uses MutableContextWrapper(applicationContext) so Activity references are never leaked.
- * - Enforces a bounded LRU pool of live WebViews (3 in standard mode, 1 in low-memory mode)
- *   for mid-range Android devices (e.g., Redmi Note 14), persisting/restoring WebView Bundles
- *   across evictions and tab switches.
- * - Honestly reports SHARED_PROCESS_WEBVIEW storage model (supportsIsolation = false).
+ * - Probes WebViewFeature.MULTI_PROFILE dynamically at runtime via [WebKitProfileBridge].
+ * - Assigns each session's dedicated profile via WebViewCompat.setProfile() IMMEDIATELY after
+ *   WebView construction and BEFORE hardened settings, clients, restoreState(), or loadUrl().
+ * - Preserves the bounded LRU pool (3 in standard mode, 1 in low-memory mode) and always
+ *   re-applies the session's profile when a WebView is evicted and later recreated.
+ * - Uses profile-specific Profile.getCookieManager() and Profile.getWebStorage() exclusively
+ *   for isolated sessions, never default-profile singletons.
+ * - Falls back honestly to SHARED_PROCESS_WEBVIEW (supportsIsolation = false) on devices where
+ *   MULTI_PROFILE is unsupported or fails at runtime.
+ * - Blocks ProfileStore.deleteProfile() if any live WebViews remain bound to that session.
  */
 class AndroidWebViewBrowserEngine(
     context: Context,
-    private val stateStore: BrowserTabStateStore = BrowserTabStateStore()
+    private val stateStore: BrowserTabStateStore = BrowserTabStateStore(),
+    private val profileBridge: WebKitProfileBridge = AndroidXWebKitProfileBridge(),
+    private val webViewFactory: (Context) -> WebView = { WebView(it) }
 ) : WebBrowserEngine, AndroidBrowserViewportHost {
 
     private val appContext = context.applicationContext
@@ -59,6 +73,7 @@ class AndroidWebViewBrowserEngine(
     private data class LiveWebViewEntry(
         val tabId: Long,
         val sessionId: Long,
+        val assignedProfileName: String?,
         val contextWrapper: MutableContextWrapper,
         val webView: WebView,
         var hasLoadedInitialUrl: Boolean = false
@@ -67,6 +82,10 @@ class AndroidWebViewBrowserEngine(
     // LinkedHashMap in access-order acts as a deterministic LRU cache of live WebViews
     private val liveWebViews = LinkedHashMap<Long, LiveWebViewEntry>(4, 0.75f, true)
     private val savedBundles = HashMap<Long, Bundle>()
+
+    // Stable per-session profile names and verified runtime storage statuses
+    private val sessionProfileNames = ConcurrentHashMap<Long, String>()
+    private val sessionStorageStatuses = ConcurrentHashMap<Long, ProfileStorageStatus>()
 
     @Volatile
     private var maxLiveWebViews: Int = DEFAULT_MAX_LIVE_WEBVIEWS
@@ -77,24 +96,97 @@ class AndroidWebViewBrowserEngine(
     @Volatile
     private var metadataCallback: ((Long, String, String, Boolean, Boolean) -> Unit)? = null
 
-    override val engineId: String = "ample-android-webview-v2"
+    override val engineId: String = "ample-android-webview-v3"
     override val displayName: String = "Android WebView Runtime"
 
-    override fun inspectStatus(): EngineStatus = EngineStatus(
-        engineId = engineId,
-        displayName = displayName,
-        readiness = EngineReadiness.READY,
-        summary = "Active HTTP/HTTPS WebView runtime with strict TLS verification and bounded tab pool. Uses shared single-process CookieManager/WebStorage (sessions are not isolated).",
-        supportsIsolation = false,
-        supportsFingerprintProtection = false,
-        storageModel = ProfileStorageModel.SHARED_PROCESS_WEBVIEW
-    )
+    override fun isMultiProfileSupported(): Boolean {
+        return runCatching { profileBridge.isMultiProfileSupported() }.getOrDefault(false)
+    }
+
+    override fun inspectStatus(): EngineStatus {
+        val probeResult = runCatching { profileBridge.isMultiProfileSupported() }
+        val multiProfileSupported = probeResult.getOrNull() == true
+        val probeFailed = probeResult.isFailure
+
+        return if (multiProfileSupported) {
+            EngineStatus(
+                engineId = engineId,
+                displayName = displayName,
+                readiness = EngineReadiness.READY,
+                summary = "Active HTTP/HTTPS WebView runtime with AndroidX WebKit Multi-Profile storage isolation (per-session cookies, localStorage, IndexedDB, and site cache). Proxy routing and fingerprint protection are not implemented.",
+                supportsIsolation = true,
+                supportsFingerprintProtection = false,
+                storageModel = ProfileStorageModel.ISOLATED_CONTAINER,
+                storageStatus = ProfileStorageStatus.ISOLATED_STORAGE
+            )
+        } else {
+            val status = if (probeFailed) ProfileStorageStatus.UNSUPPORTED else ProfileStorageStatus.SHARED_STORAGE
+            EngineStatus(
+                engineId = engineId,
+                displayName = displayName,
+                readiness = EngineReadiness.READY,
+                summary = "Active HTTP/HTTPS WebView runtime in shared-process fallback mode. WebViewFeature.MULTI_PROFILE is unavailable on this device, so browser sessions share cookies and website data.",
+                supportsIsolation = false,
+                supportsFingerprintProtection = false,
+                storageModel = ProfileStorageModel.SHARED_PROCESS_WEBVIEW,
+                storageStatus = status
+            )
+        }
+    }
+
+    override fun getSessionProfileName(sessionId: Long, persistedName: String?): String {
+        val existing = sessionProfileNames[sessionId]
+        val resolved = when {
+            WebKitProfileNaming.isValidManagedProfileName(persistedName) -> persistedName!!
+            existing != null && WebKitProfileNaming.isValidManagedProfileName(existing) -> existing
+            else -> WebKitProfileNaming.forSessionId(sessionId)
+        }
+        sessionProfileNames[sessionId] = resolved
+        return resolved
+    }
+
+    override fun getSessionStorageStatus(sessionId: Long): ProfileStorageStatus {
+        sessionStorageStatuses[sessionId]?.let { return it }
+        val probeResult = runCatching { profileBridge.isMultiProfileSupported() }
+        return when {
+            probeResult.isFailure -> ProfileStorageStatus.UNSUPPORTED
+            probeResult.getOrDefault(false) -> ProfileStorageStatus.ISOLATED_STORAGE
+            else -> ProfileStorageStatus.SHARED_STORAGE
+        }
+    }
+
+    override fun prepareSessionProfile(sessionId: Long, persistedName: String?): ProfileStorageStatus {
+        val profileName = getSessionProfileName(sessionId, persistedName)
+        val probeResult = runCatching { profileBridge.isMultiProfileSupported() }
+        if (probeResult.isFailure) {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.UNSUPPORTED
+            return ProfileStorageStatus.UNSUPPORTED
+        }
+        if (!probeResult.getOrDefault(false)) {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.SHARED_STORAGE
+            return ProfileStorageStatus.SHARED_STORAGE
+        }
+        val created = runCatching { profileBridge.getOrCreateProfile(profileName) }.getOrDefault(false)
+        val status = if (created) {
+            ProfileStorageStatus.ISOLATED_STORAGE
+        } else {
+            ProfileStorageStatus.UNSUPPORTED
+        }
+        sessionStorageStatuses[sessionId] = status
+        return status
+    }
 
     override suspend fun prepareSession(session: BrowserSession): EngineResult<Unit> {
+        if (session.id > 0L) {
+            prepareSessionProfile(session.id, session.webkitProfileName)
+        }
         return EngineResult.Success(Unit)
     }
 
     override suspend fun openTab(session: BrowserSession, tab: SessionTab): EngineResult<Unit> {
+        if (session.id > 0L) {
+            getSessionProfileName(session.id, session.webkitProfileName)
+        }
         stateStore.getOrCreate(
             tabId = tab.id,
             sessionId = session.id,
@@ -105,11 +197,7 @@ class AndroidWebViewBrowserEngine(
     }
 
     override suspend fun releaseSession(sessionId: Long): EngineResult<Unit> {
-        val tabIds = synchronized(liveWebViews) {
-            liveWebViews.values.filter { it.sessionId == sessionId }.map { it.tabId }
-        }
-        tabIds.forEach { destroyWebViewEntry(it, dropSavedBundle = true) }
-        stateStore.removeSession(sessionId)
+        releaseSessionWebViewsInternal(sessionId)
         return EngineResult.Success(Unit)
     }
 
@@ -127,15 +215,23 @@ class AndroidWebViewBrowserEngine(
         tabId: Long,
         sessionId: Long,
         initialUrl: String,
-        initialTitle: String
+        initialTitle: String,
+        profileName: String?
     ): View {
+        val resolvedProfileName = getSessionProfileName(sessionId, profileName)
         stateStore.getOrCreate(tabId, sessionId, initialUrl, initialTitle)
 
         val entry = synchronized(liveWebViews) {
             liveWebViews[tabId]?.also { existing ->
                 existing.contextWrapper.baseContext = hostContext
                 (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
-            } ?: createWebViewEntryLocked(hostContext, tabId, sessionId, initialUrl)
+            } ?: createWebViewEntryLocked(
+                hostContext = hostContext,
+                tabId = tabId,
+                sessionId = sessionId,
+                initialUrl = initialUrl,
+                profileName = resolvedProfileName
+            )
         }
 
         if (!entry.hasLoadedInitialUrl) {
@@ -272,6 +368,10 @@ class AndroidWebViewBrowserEngine(
         }
     }
 
+    /**
+     * Explicit shared-storage cleanup used ONLY when MULTI_PROFILE is unavailable
+     * and the user confirms wiping data shared across all sessions.
+     */
     override fun clearSharedBrowsingData(onComplete: (Boolean) -> Unit) {
         runCatching {
             CookieManager.getInstance().removeAllCookies { cleared ->
@@ -290,6 +390,165 @@ class AndroidWebViewBrowserEngine(
         }
     }
 
+    /**
+     * Clears cookies ONLY for the target isolated profile using Profile.getCookieManager().
+     * Never falls back to default-profile CookieManager.getInstance().
+     */
+    override fun clearProfileCookies(
+        sessionId: Long,
+        profileName: String,
+        onComplete: (ProfileOperationResult) -> Unit
+    ) {
+        if (!isMultiProfileSupported()) {
+            onComplete(
+                ProfileOperationResult.UnsupportedFallback(
+                    "Device WebView does not support MULTI_PROFILE. Use explicit shared data cleanup instead."
+                )
+            )
+            return
+        }
+        val resolvedName = getSessionProfileName(sessionId, profileName)
+        val invoked = runCatching {
+            profileBridge.clearProfileCookies(resolvedName) { _ ->
+                // Clear transient cache/form data only on WebViews belonging to this session
+                synchronized(liveWebViews) {
+                    liveWebViews.values
+                        .filter { it.sessionId == sessionId }
+                        .forEach { entry ->
+                            runCatching {
+                                entry.webView.clearCache(true)
+                                entry.webView.clearFormData()
+                            }
+                        }
+                }
+                onComplete(
+                    ProfileOperationResult.Success(
+                        "Cleared cookies for isolated profile $resolvedName."
+                    )
+                )
+            }
+        }.getOrElse { error ->
+            onComplete(
+                ProfileOperationResult.Failure(
+                    reason = "Failed to clear cookies for profile $resolvedName.",
+                    cause = error
+                )
+            )
+            return
+        }
+        if (!invoked) {
+            onComplete(
+                ProfileOperationResult.Failure(
+                    reason = "WebKit ProfileStore rejected cookie clear for profile $resolvedName."
+                )
+            )
+        }
+    }
+
+    /**
+     * Clears website storage (localStorage, IndexedDB, CacheStorage) ONLY for the target
+     * isolated profile using Profile.getWebStorage(). Never falls back to WebStorage.getInstance().
+     */
+    override fun clearProfileWebStorage(
+        sessionId: Long,
+        profileName: String
+    ): ProfileOperationResult {
+        if (!isMultiProfileSupported()) {
+            return ProfileOperationResult.UnsupportedFallback(
+                "Device WebView does not support MULTI_PROFILE. Use explicit shared data cleanup instead."
+            )
+        }
+        val resolvedName = getSessionProfileName(sessionId, profileName)
+        return runCatching {
+            val cleared = profileBridge.clearProfileWebStorage(resolvedName)
+            if (cleared) {
+                synchronized(liveWebViews) {
+                    liveWebViews.values
+                        .filter { it.sessionId == sessionId }
+                        .forEach { entry ->
+                            runCatching { entry.webView.clearCache(true) }
+                        }
+                }
+                ProfileOperationResult.Success(
+                    "Cleared website storage for isolated profile $resolvedName."
+                )
+            } else {
+                ProfileOperationResult.Failure(
+                    reason = "WebKit ProfileStore could not clear web storage for profile $resolvedName."
+                )
+            }
+        }.getOrElse { error ->
+            ProfileOperationResult.Failure(
+                reason = "Failed to clear website storage for profile $resolvedName.",
+                cause = error
+            )
+        }
+    }
+
+    /**
+     * Safely deletes an isolated profile's on-disk data.
+     * Guards against ProfileStore.deleteProfile() failure when WebViews are still bound to
+     * the profile: either returns [ProfileOperationResult.BlockedActiveWebViews] or releases
+     * all WebViews for [sessionId] first when [releaseActiveWebViewsFirst] is true.
+     * In shared-fallback mode, releases session WebViews without wiping shared storage used by
+     * other sessions.
+     */
+    override fun deleteProfileData(
+        sessionId: Long,
+        profileName: String,
+        releaseActiveWebViewsFirst: Boolean
+    ): ProfileOperationResult {
+        val resolvedName = getSessionProfileName(sessionId, profileName)
+        val activeCount = activeWebViewCountForSession(sessionId)
+        if (activeCount > 0 && !releaseActiveWebViewsFirst) {
+            return ProfileOperationResult.BlockedActiveWebViews(
+                activeCount = activeCount,
+                reason = "Cannot delete profile $resolvedName while $activeCount active WebView(s) are open. Close the session tabs first."
+            )
+        }
+
+        if (activeCount > 0 && releaseActiveWebViewsFirst) {
+            releaseSessionWebViewsInternal(sessionId)
+        }
+
+        val remainingActive = activeWebViewCountForSession(sessionId)
+        if (remainingActive > 0) {
+            return ProfileOperationResult.BlockedActiveWebViews(
+                activeCount = remainingActive,
+                reason = "Could not release all WebViews for profile $resolvedName ($remainingActive still active)."
+            )
+        }
+
+        if (!isMultiProfileSupported()) {
+            sessionProfileNames.remove(sessionId)
+            sessionStorageStatuses.remove(sessionId)
+            return ProfileOperationResult.UnsupportedFallback(
+                "Shared storage mode active: closed session tabs without deleting cookies shared with other sessions."
+            )
+        }
+
+        return runCatching {
+            val deleted = profileBridge.deleteProfile(resolvedName)
+            if (deleted) {
+                sessionProfileNames.remove(sessionId)
+                sessionStorageStatuses.remove(sessionId)
+                ProfileOperationResult.Success("Deleted isolated WebKit profile $resolvedName.")
+            } else {
+                ProfileOperationResult.Failure(
+                    reason = "ProfileStore.deleteProfile($resolvedName) returned false."
+                )
+            }
+        }.getOrElse { error ->
+            ProfileOperationResult.Failure(
+                reason = "Failed to delete isolated WebKit profile $resolvedName.",
+                cause = error
+            )
+        }
+    }
+
+    override fun activeWebViewCountForSession(sessionId: Long): Int =
+        synchronized(liveWebViews) { liveWebViews.values.count { it.sessionId == sessionId } }
+
     override fun setMetadataPersistenceCallback(
         callback: ((tabId: Long, title: String, url: String, canGoBack: Boolean, canGoForward: Boolean) -> Unit)?
     ) {
@@ -298,16 +557,35 @@ class AndroidWebViewBrowserEngine(
 
     fun activeLiveWebViewCount(): Int = synchronized(liveWebViews) { liveWebViews.size }
 
+    fun assignedProfileForTab(tabId: Long): String? =
+        synchronized(liveWebViews) { liveWebViews[tabId]?.assignedProfileName }
+
+    private fun releaseSessionWebViewsInternal(sessionId: Long) {
+        val tabIds = synchronized(liveWebViews) {
+            liveWebViews.values.filter { it.sessionId == sessionId }.map { it.tabId }
+        }
+        tabIds.forEach { destroyWebViewEntry(it, dropSavedBundle = true) }
+        stateStore.removeSession(sessionId)
+    }
+
     private fun createWebViewEntryLocked(
         hostContext: Context,
         tabId: Long,
         sessionId: Long,
-        initialUrl: String
+        initialUrl: String,
+        profileName: String
     ): LiveWebViewEntry {
         evictExcessWebViewsLocked(keepTabId = tabId)
 
         val wrapper = MutableContextWrapper(hostContext)
-        val webView = WebView(wrapper).apply {
+        val webView = webViewFactory(wrapper)
+
+        // CRITICAL API ORDERING:
+        // WebViewCompat.setProfile() MUST run immediately after WebView construction and BEFORE
+        // any navigation, settings access, client attachment, or state restoration.
+        val assignedProfile = applyProfileBeforeInit(webView, sessionId, profileName)
+
+        webView.apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -335,6 +613,7 @@ class AndroidWebViewBrowserEngine(
         val entry = LiveWebViewEntry(
             tabId = tabId,
             sessionId = sessionId,
+            assignedProfileName = assignedProfile,
             contextWrapper = wrapper,
             webView = webView,
             hasLoadedInitialUrl = false
@@ -342,6 +621,46 @@ class AndroidWebViewBrowserEngine(
         liveWebViews[tabId] = entry
         stateStore.getOrCreate(tabId, sessionId, initialUrl)
         return entry
+    }
+
+    private fun applyProfileBeforeInit(
+        webView: WebView,
+        sessionId: Long,
+        profileName: String
+    ): String? {
+        val probeResult = runCatching { profileBridge.isMultiProfileSupported() }
+        if (probeResult.isFailure) {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.UNSUPPORTED
+            return null
+        }
+        if (!probeResult.getOrDefault(false)) {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.SHARED_STORAGE
+            return null
+        }
+
+        val created = runCatching { profileBridge.getOrCreateProfile(profileName) }.getOrDefault(false)
+        if (!created) {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.UNSUPPORTED
+            return null
+        }
+
+        val assigned = runCatching {
+            profileBridge.setWebViewProfile(webView, profileName)
+        }.getOrDefault(false)
+
+        if (!assigned) {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.UNSUPPORTED
+            return null
+        }
+
+        val verified = runCatching { profileBridge.getWebViewProfileName(webView) }.getOrNull()
+        return if (verified == profileName) {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.ISOLATED_STORAGE
+            verified
+        } else {
+            sessionStorageStatuses[sessionId] = ProfileStorageStatus.UNSUPPORTED
+            null
+        }
     }
 
     private fun loadNormalizedInternal(tabId: Long, webView: WebView, rawUrl: String) {

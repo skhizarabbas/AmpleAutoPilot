@@ -31,6 +31,8 @@ data class BrowserSession(
     val tabCount: Int = 0,
     val activeTabId: Long? = null,
     val lastOpenedAtMillis: Long? = null,
+    val webkitProfileName: String = "",
+    val storageMode: String = "UNASSIGNED",
     val createdAtMillis: Long = System.currentTimeMillis(),
     val updatedAtMillis: Long = System.currentTimeMillis()
 )

@@ -54,5 +54,25 @@ object DatabaseMigrations {
         }
     }
 
-    val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+    /**
+     * Schema v3 -> v4 (Phase 3):
+     * Adds persistent AndroidX WebKit Multi-Profile metadata (`webkit_profile_name` and
+     * `storage_mode`) to `browser_sessions` and backfills deterministic profile identifiers
+     * (`ample_session_<id>`) for all pre-existing sessions without losing data.
+     */
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "ALTER TABLE `browser_sessions` ADD COLUMN `webkit_profile_name` TEXT NOT NULL DEFAULT ''"
+            )
+            db.execSQL(
+                "ALTER TABLE `browser_sessions` ADD COLUMN `storage_mode` TEXT NOT NULL DEFAULT 'UNASSIGNED'"
+            )
+            db.execSQL(
+                "UPDATE `browser_sessions` SET `webkit_profile_name` = 'ample_session_' || `id` WHERE `webkit_profile_name` = ''"
+            )
+        }
+    }
+
+    val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 }

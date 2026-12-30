@@ -18,6 +18,9 @@ import com.example.engine.browser.BrowserTabStateStore
 import com.example.engine.browser.BrowserUrlValidator
 import com.example.engine.browser.ProfileStorageModel
 import com.example.engine.browser.UrlValidationResult
+import com.example.engine.profile.ProfileOperationResult
+import com.example.engine.profile.ProfileStorageStatus
+import com.example.engine.profile.WebKitProfileNaming
 import com.example.ui.browser.BrowserViewModel
 import com.example.ui.state.UiState
 import kotlinx.coroutines.Dispatchers
@@ -224,6 +227,37 @@ class BrowserViewModelTest {
         override fun setMetadataPersistenceCallback(
             callback: ((Long, String, String, Boolean, Boolean) -> Unit)?
         ) = Unit
+
+        override fun isMultiProfileSupported(): Boolean = false
+
+        override fun getSessionStorageStatus(sessionId: Long): ProfileStorageStatus =
+            ProfileStorageStatus.SHARED_STORAGE
+
+        override fun getSessionProfileName(sessionId: Long, persistedName: String?): String =
+            WebKitProfileNaming.resolveForSession(sessionId, persistedName)
+
+        override fun prepareSessionProfile(sessionId: Long, persistedName: String?): ProfileStorageStatus =
+            ProfileStorageStatus.SHARED_STORAGE
+
+        override fun clearProfileCookies(
+            sessionId: Long,
+            profileName: String,
+            onComplete: (ProfileOperationResult) -> Unit
+        ) {
+            onComplete(ProfileOperationResult.UnsupportedFallback("Shared fallback mode"))
+        }
+
+        override fun clearProfileWebStorage(sessionId: Long, profileName: String): ProfileOperationResult =
+            ProfileOperationResult.UnsupportedFallback("Shared fallback mode")
+
+        override fun deleteProfileData(
+            sessionId: Long,
+            profileName: String,
+            releaseActiveWebViewsFirst: Boolean
+        ): ProfileOperationResult =
+            ProfileOperationResult.UnsupportedFallback("Shared fallback mode")
+
+        override fun activeWebViewCountForSession(sessionId: Long): Int = 0
     }
 
     private class InMemoryBrowserSessionRepository : SessionRepository {
@@ -315,6 +349,20 @@ class BrowserViewModelTest {
         }
 
         override suspend fun markSessionOpened(sessionId: Long) = Unit
+
+        override suspend fun updateSessionProfileMetadata(
+            sessionId: Long,
+            profileName: String,
+            storageMode: String
+        ) {
+            sessions.value = sessions.value.map {
+                if (it.id == sessionId) {
+                    it.copy(webkitProfileName = profileName, storageMode = storageMode)
+                } else {
+                    it
+                }
+            }
+        }
     }
 
     private class InMemoryActivityLogRepo : ActivityLogRepository {

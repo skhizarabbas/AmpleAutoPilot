@@ -63,3 +63,28 @@ Yes, **but NOT with vanilla single-process `android.webkit.WebView`**. Three val
      - When unsupported (older WebView / API 24–27 without updated WebView): transparently fall back to `SHARED_PROCESS_WEBVIEW` and keep `supportsIsolation = false`.
 2. **Long-Term (Full Cross-Version & Custom Transport Isolation):**
    - Introduce an optional **GeckoView** engine module implementing the exact same `WebBrowserEngine` interface—possible without modifying a single Jetpack Compose screen thanks to the decoupled engine boundary established in Phase 1 and Phase 2.
+
+---
+
+## 4. Phase 3 Implementation Status (`androidx.webkit:webkit:1.13.0`)
+
+Phase 3 implements **Option A (`androidx.webkit.ProfileStore` / `WebViewFeature.MULTI_PROFILE`)** behind `WebKitProfileBridge` and `AndroidWebViewBrowserEngine`:
+
+- **Runtime Capability Check:** Probes `WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)` at runtime (never assumes API level guarantees support).
+- **Stable Profile Naming:** Persists `webkit_profile_name = "ample_session_<id>"` in Room (`MIGRATION_3_4`, schema v4), strictly rejecting the reserved `"Default"` Chromium profile.
+- **Strict API Ordering:** Invokes `WebViewCompat.setProfile(webView, profileName)` immediately after `WebView` construction and **before** settings configuration, clients, `restoreState()`, or `loadUrl()`, including after bounded LRU eviction and recreation.
+- **Profile-Scoped Cleanup & Safe Deletion:** Uses `Profile.getCookieManager()` and `Profile.getWebStorage()` exclusively for isolated profiles; blocks `ProfileStore.deleteProfile()` if active WebViews remain bound to that profile (releasing/destroying them first on confirmed session deletion).
+- **Honest Fallback:** When `MULTI_PROFILE` is unsupported, reports `supportsIsolation = false` and `SHARED_PROCESS_WEBVIEW` (`Shared Storage` badge), keeps the app fully usable, and never deletes shared cookies when removing a single session.
+
+### Scope of Isolation in Phase 3
+
+| Storage / Capability | Isolated in Phase 3 (when `MULTI_PROFILE` supported)? | Notes |
+|---|---|---|
+| Cookies (`Profile.getCookieManager()`) | **Yes** | Per-profile cookie jar |
+| `localStorage` & `sessionStorage` | **Yes** | Partitioned via `Profile.getWebStorage()` |
+| IndexedDB & CacheStorage / Service Worker storage | **Yes** | Partitioned inside each WebKit `Profile` directory |
+| HTTP disk cache | **Yes** | Scoped per WebKit `Profile` |
+| IP Address / Proxy Routing | **No** | `ProxyEngine` remains interface-only |
+| Device / Browser Fingerprint | **No** | Standard Android System WebView environment |
+| Process Memory Isolation | **No** | Profiles run in-process for mid-range RAM efficiency |
+

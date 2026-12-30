@@ -566,7 +566,7 @@ private fun EngineStatusCard(status: EngineStatus) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "ID: ${status.engineId} · Storage: ${status.storageModel.label} · Isolation: ${if (status.supportsIsolation) "Active" else "Off"} · Fingerprint: ${if (status.supportsFingerprintProtection) "Active" else "Off"}",
+                text = "ID: ${status.engineId} · Storage: ${status.storageStatus.label} · Cookies/Site Data: ${if (status.supportsIsolation) "Isolated" else "Shared"} · Fingerprint: ${if (status.supportsFingerprintProtection) "Active" else "Off"}",
                 style = MonoCodeStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
             )

@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.GppBad
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.PublicOff
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -62,7 +63,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -78,7 +78,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.domain.model.SessionTab
 import com.example.engine.browser.BrowserError
-import com.example.engine.browser.BrowserTabRuntimeState
+import com.example.engine.profile.ProfileStorageStatus
 import com.example.engine.webview.AndroidBrowserViewportHost
 import com.example.engine.webview.SafeDownloadHelper
 import com.example.ui.components.EmptyStateCard
@@ -104,6 +104,7 @@ fun BrowserScreen(
 
     var showTabSwitcher by remember { mutableStateOf(false) }
     var showCloseAllConfirm by remember { mutableStateOf(false) }
+    var showClearSharedConfirm by remember { mutableStateOf(false) }
     var showStorageInfo by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
 
@@ -165,6 +166,12 @@ fun BrowserScreen(
                     val data = state.data
                     val activeTab = data.activeTab
                     val runtime = data.activeTabRuntime
+                    val isIsolated = data.storageStatus == ProfileStorageStatus.ISOLATED_STORAGE
+                    val statusTint = when (data.storageStatus) {
+                        ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondary
+                        ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiary
+                        ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
+                    }
 
                     BrowserTopAddressBar(
                         sessionName = data.session.name,
@@ -172,6 +179,7 @@ fun BrowserScreen(
                         isSecureHttps = runtime?.isSecureHttps == true,
                         hasSslError = runtime?.error is BrowserError.SslError,
                         tabCount = data.tabs.size,
+                        isIsolatedStorage = isIsolated,
                         addressError = addressError,
                         showOverflowMenu = showOverflowMenu,
                         onDismissOverflow = { showOverflowMenu = false },
@@ -183,9 +191,17 @@ fun BrowserScreen(
                         },
                         onClearAddressError = viewModel::clearAddressError,
                         onOpenTabs = { showTabSwitcher = true },
-                        onClearSiteData = {
+                        onClearProfileCookies = {
                             showOverflowMenu = false
-                            viewModel.clearSharedBrowsingData()
+                            viewModel.clearProfileCookies()
+                        },
+                        onClearProfileWebStorage = {
+                            showOverflowMenu = false
+                            viewModel.clearProfileWebStorage()
+                        },
+                        onRequestClearSharedData = {
+                            showOverflowMenu = false
+                            showClearSharedConfirm = true
                         },
                         onShowStorageInfo = {
                             showOverflowMenu = false
@@ -212,17 +228,18 @@ fun BrowserScreen(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
 
-                    // Honest shared-storage info bar (tappable for details)
+                    // Honest profile storage status bar (tappable for details & cleanup)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { showStorageInfo = true },
+                            .clickable { showStorageInfo = true }
+                            .testTag("browser_storage_status_bar"),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -236,9 +253,10 @@ fun BrowserScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = data.engineStatus.storageModel.label,
+                                text = data.storageStatus.label,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.tertiary
+                                color = statusTint,
+                                modifier = Modifier.testTag("browser_storage_badge")
                             )
                         }
                     }
@@ -269,6 +287,7 @@ fun BrowserScreen(
                         } else {
                             BrowserViewportContainer(
                                 tab = activeTab,
+                                profileName = data.profileName,
                                 viewportHost = viewportHost,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -298,7 +317,8 @@ fun BrowserScreen(
             session = currentData.session,
             tabs = currentData.tabs,
             activeTabId = currentData.activeTab?.id,
-            engineStatus = currentData.engineStatus,
+            profileName = currentData.profileName,
+            storageStatus = currentData.storageStatus,
             onSelectTab = viewModel::switchTab,
             onCloseTab = viewModel::closeTab,
             onNewTab = { viewModel.createNewTab() },
@@ -321,9 +341,24 @@ fun BrowserScreen(
         )
     }
 
+    if (showClearSharedConfirm) {
+        ClearSharedDataConfirmDialog(
+            onDismiss = { showClearSharedConfirm = false },
+            onConfirm = {
+                viewModel.clearSharedBrowsingData()
+                showClearSharedConfirm = false
+            }
+        )
+    }
+
     if (showStorageInfo && currentData != null) {
         StorageIsolationInfoDialog(
             engineStatus = currentData.engineStatus,
+            profileName = currentData.profileName,
+            storageStatus = currentData.storageStatus,
+            onClearProfileCookies = viewModel::clearProfileCookies,
+            onClearProfileWebStorage = viewModel::clearProfileWebStorage,
+            onRequestClearSharedData = { showClearSharedConfirm = true },
             onDismiss = { showStorageInfo = false }
         )
     }
@@ -346,6 +381,7 @@ fun BrowserScreen(
 @Composable
 private fun BrowserViewportContainer(
     tab: SessionTab,
+    profileName: String,
     viewportHost: AndroidBrowserViewportHost,
     modifier: Modifier = Modifier
 ) {
@@ -367,7 +403,8 @@ private fun BrowserViewportContainer(
                     tabId = tab.id,
                     sessionId = tab.sessionId,
                     initialUrl = tab.url,
-                    initialTitle = tab.title
+                    initialTitle = tab.title,
+                    profileName = profileName
                 )
                 container.addView(child)
                 attachedChild = child
@@ -379,7 +416,8 @@ private fun BrowserViewportContainer(
                 tabId = tab.id,
                 sessionId = tab.sessionId,
                 initialUrl = tab.url,
-                initialTitle = tab.title
+                initialTitle = tab.title,
+                profileName = profileName
             )
             if (container.childCount != 1 || container.getChildAt(0) !== desired) {
                 container.removeAllViews()
@@ -404,6 +442,7 @@ private fun BrowserTopAddressBar(
     isSecureHttps: Boolean,
     hasSslError: Boolean,
     tabCount: Int,
+    isIsolatedStorage: Boolean,
     addressError: String?,
     showOverflowMenu: Boolean,
     onDismissOverflow: () -> Unit,
@@ -412,7 +451,9 @@ private fun BrowserTopAddressBar(
     onSubmitAddress: (String) -> Unit,
     onClearAddressError: () -> Unit,
     onOpenTabs: () -> Unit,
-    onClearSiteData: () -> Unit,
+    onClearProfileCookies: () -> Unit,
+    onClearProfileWebStorage: () -> Unit,
+    onRequestClearSharedData: () -> Unit,
     onShowStorageInfo: () -> Unit,
     onRequestCloseAll: () -> Unit
 ) {
@@ -553,13 +594,26 @@ private fun BrowserTopAddressBar(
                             onOpenTabs()
                         }
                     )
+                    if (isIsolatedStorage) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.profile_clear_cookies)) },
+                            leadingIcon = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) },
+                            onClick = onClearProfileCookies
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.profile_clear_web_storage)) },
+                            leadingIcon = { Icon(Icons.Outlined.Storage, contentDescription = null) },
+                            onClick = onClearProfileWebStorage
+                        )
+                    } else {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.browser_clear_site_data)) },
+                            leadingIcon = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) },
+                            onClick = onRequestClearSharedData
+                        )
+                    }
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.browser_clear_site_data)) },
-                        leadingIcon = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) },
-                        onClick = onClearSiteData
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Storage & Isolation Info") },
+                        text = { Text("Profile Storage Info") },
                         leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null) },
                         onClick = onShowStorageInfo
                     )

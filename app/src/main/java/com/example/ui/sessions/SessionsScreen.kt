@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material.icons.outlined.WebAsset
 import androidx.compose.material3.Button
@@ -65,6 +66,7 @@ import com.example.domain.model.BrowserSession
 import com.example.domain.model.ProxyProfile
 import com.example.domain.model.SessionStatus
 import com.example.domain.model.SessionTab
+import com.example.engine.profile.ProfileStorageStatus
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorStateView
 import com.example.ui.components.LoadingStateView
@@ -94,6 +96,7 @@ fun SessionsScreen(
     var editingSession by remember { mutableStateOf<BrowserSession?>(null) }
     var sessionPendingDelete by remember { mutableStateOf<BrowserSession?>(null) }
     var tabTargetSession by remember { mutableStateOf<BrowserSession?>(null) }
+    var storageTargetSession by remember { mutableStateOf<BrowserSession?>(null) }
 
     LaunchedEffect(openCreateInitially) {
         if (openCreateInitially) {
@@ -259,13 +262,21 @@ fun SessionsScreen(
                                 }
                                 val tabs by tabsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
+                                val sessionProfileName = remember(session.id, session.webkitProfileName) {
+                                    viewModel.resolveProfileName(session)
+                                }
+                                val sessionStorageStatus = viewModel.resolveSessionStorageStatus(session)
+
                                 SessionCard(
                                     session = session,
+                                    profileName = sessionProfileName,
+                                    storageStatus = sessionStorageStatus,
                                     assignedProxy = session.proxyProfileId?.let { proxyMap[it] },
                                     compact = data.compactCards,
                                     isExpanded = isExpanded,
                                     tabs = tabs,
                                     onLaunch = { onLaunchSession(session.id) },
+                                    onManageStorage = { storageTargetSession = session },
                                     onToggleExpand = { viewModel.toggleExpandedSession(session.id) },
                                     onTogglePin = { viewModel.togglePin(session) },
                                     onCycleStatus = { viewModel.cycleStatus(session) },
@@ -371,6 +382,8 @@ fun SessionsScreen(
     sessionPendingDelete?.let { pending ->
         DeleteSessionDialog(
             session = pending,
+            storageStatus = viewModel.resolveSessionStorageStatus(pending),
+            profileName = viewModel.resolveProfileName(pending),
             onDismiss = { sessionPendingDelete = null },
             onConfirm = {
                 viewModel.deleteSession(pending)
@@ -378,16 +391,31 @@ fun SessionsScreen(
             }
         )
     }
+
+    storageTargetSession?.let { target ->
+        SessionProfileStorageDialog(
+            session = target,
+            profileName = viewModel.resolveProfileName(target),
+            storageStatus = viewModel.resolveSessionStorageStatus(target),
+            onClearProfileCookies = { viewModel.clearSessionProfileCookies(target) },
+            onClearProfileWebStorage = { viewModel.clearSessionProfileWebStorage(target) },
+            onClearSharedData = { viewModel.clearSharedBrowsingData() },
+            onDismiss = { storageTargetSession = null }
+        )
+    }
 }
 
 @Composable
 private fun SessionCard(
     session: BrowserSession,
+    profileName: String,
+    storageStatus: ProfileStorageStatus,
     assignedProxy: ProxyProfile?,
     compact: Boolean,
     isExpanded: Boolean,
     tabs: List<SessionTab>,
     onLaunch: () -> Unit,
+    onManageStorage: () -> Unit,
     onToggleExpand: () -> Unit,
     onTogglePin: () -> Unit,
     onCycleStatus: () -> Unit,
@@ -400,6 +428,11 @@ private fun SessionCard(
         SessionStatus.ACTIVE -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.secondary
         SessionStatus.PAUSED -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.tertiary
         SessionStatus.ARCHIVED -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val (storageBg, storageFg) = when (storageStatus) {
+        ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f) to MaterialTheme.colorScheme.secondary
+        ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f) to MaterialTheme.colorScheme.tertiary
+        ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f) to MaterialTheme.colorScheme.error
     }
 
     Surface(
@@ -472,6 +505,28 @@ private fun SessionCard(
                         modifier = Modifier.size(20.dp)
                     )
                 }
+            }
+
+            // Honest storage isolation status + profile ID row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusPill(
+                    label = storageStatus.label,
+                    containerColor = storageBg,
+                    contentColor = storageFg,
+                    showDot = storageStatus == ProfileStorageStatus.ISOLATED_STORAGE
+                )
+                Text(
+                    text = profileName,
+                    style = MonoCodeStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             if (!compact) {
@@ -581,6 +636,17 @@ private fun SessionCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onManageStorage,
+                        modifier = Modifier.testTag("profile_storage_${session.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Storage,
+                            contentDescription = stringResource(R.string.profile_storage_manage),
+                            tint = storageFg,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     IconButton(
                         onClick = onEdit,
                         modifier = Modifier.testTag("edit_session_${session.id}")

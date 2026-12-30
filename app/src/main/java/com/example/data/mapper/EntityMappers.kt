@@ -29,6 +29,8 @@ fun BrowserSessionEntity.toDomain(tabCount: Int = 0): BrowserSession = BrowserSe
     tabCount = tabCount,
     activeTabId = activeTabId,
     lastOpenedAtMillis = lastOpenedAtMillis,
+    webkitProfileName = webkitProfileName,
+    storageMode = storageMode,
     createdAtMillis = createdAtMillis,
     updatedAtMillis = updatedAtMillis
 )
@@ -45,6 +47,8 @@ fun BrowserSession.toEntity(): BrowserSessionEntity = BrowserSessionEntity(
     isPinned = isPinned,
     activeTabId = activeTabId,
     lastOpenedAtMillis = lastOpenedAtMillis,
+    webkitProfileName = webkitProfileName.trim(),
+    storageMode = storageMode.trim().ifEmpty { "UNASSIGNED" },
     createdAtMillis = createdAtMillis,
     updatedAtMillis = updatedAtMillis
 )

@@ -35,6 +35,11 @@ interface SessionRepository {
     suspend fun closeTabAndSelectNext(sessionId: Long, tabId: Long): Long?
     suspend fun closeAllTabs(sessionId: Long)
     suspend fun markSessionOpened(sessionId: Long)
+    suspend fun updateSessionProfileMetadata(
+        sessionId: Long,
+        profileName: String,
+        storageMode: String
+    )
 }
 
 interface ProxyRepository {

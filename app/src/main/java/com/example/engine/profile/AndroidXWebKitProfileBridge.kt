@@ -1,0 +1,110 @@
+package com.example.engine.profile
+
+import android.webkit.WebView
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+
+/**
+ * Production bridge backed by official AndroidX WebKit Multi-Profile APIs.
+ * Always probes WebViewFeature.MULTI_PROFILE at runtime and catches platform exceptions safely.
+ */
+class AndroidXWebKitProfileBridge : WebKitProfileBridge {
+
+    override fun isMultiProfileSupported(): Boolean {
+        return runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        }.getOrDefault(false)
+    }
+
+    override fun getOrCreateProfile(profileName: String): Boolean {
+        if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
+            return false
+        }
+        return runCatching {
+            ProfileStore.getInstance().getOrCreateProfile(profileName)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * MUST be called strictly BEFORE any navigation or profile-initializing call on [webView].
+     */
+    override fun setWebViewProfile(webView: WebView, profileName: String): Boolean {
+        if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
+            return false
+        }
+        return runCatching {
+            WebViewCompat.setProfile(webView, profileName)
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun getWebViewProfileName(webView: WebView): String? {
+        if (!isMultiProfileSupported()) return null
+        return runCatching {
+            WebViewCompat.getProfile(webView).name
+        }.getOrNull()
+    }
+
+    /**
+     * Clears cookies ONLY for [profileName] via Profile.getCookieManager().
+     * Never invokes the default-profile CookieManager.getInstance().
+     */
+    override fun clearProfileCookies(profileName: String, onComplete: (Boolean) -> Unit): Boolean {
+        if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
+            return false
+        }
+        return runCatching {
+            val profile = ProfileStore.getInstance().getProfile(profileName)
+                ?: ProfileStore.getInstance().getOrCreateProfile(profileName)
+            val cookieManager = profile.cookieManager
+            cookieManager.removeAllCookies { removed ->
+                cookieManager.flush()
+                onComplete(removed)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Clears website storage (localStorage, IndexedDB, CacheStorage, etc.) ONLY for [profileName]
+     * via Profile.getWebStorage(). Never invokes the default-profile WebStorage.getInstance().
+     */
+    override fun clearProfileWebStorage(profileName: String): Boolean {
+        if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
+            return false
+        }
+        return runCatching {
+            val profile = ProfileStore.getInstance().getProfile(profileName)
+                ?: ProfileStore.getInstance().getOrCreateProfile(profileName)
+            profile.webStorage.deleteAllData()
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Deletes [profileName] from ProfileStore. Callers MUST ensure zero active WebViews
+     * are currently bound to [profileName] before invoking this method.
+     */
+    override fun deleteProfile(profileName: String): Boolean {
+        if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
+            return false
+        }
+        return runCatching {
+            val store = ProfileStore.getInstance()
+            if (store.getProfile(profileName) == null) {
+                true
+            } else {
+                store.deleteProfile(profileName)
+            }
+        }.getOrDefault(false)
+    }
+
+    override fun getAllProfileNames(): List<String> {
+        if (!isMultiProfileSupported()) return emptyList()
+        return runCatching {
+            ProfileStore.getInstance().allProfileNames
+        }.getOrDefault(emptyList())
+    }
+}

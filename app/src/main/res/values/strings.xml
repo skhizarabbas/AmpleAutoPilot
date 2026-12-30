@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">Ample AutoPilot</string>
     <string name="developer_name">Ample Tech</string>
-    <string name="phase_badge">PHASE 2 · BROWSER RUNTIME</string>
+    <string name="phase_badge">PHASE 3 · PROFILE ISOLATION</string>
 
     <!-- Navigation -->
     <string name="nav_dashboard">Dashboard</string>
@@ -108,4 +108,14 @@
     <string name="cd_browser_tabs">Switch tabs</string>
     <string name="cd_browser_menu">Browser options</string>
     <string name="cd_browser_exit">Return to sessions</string>
+
+    <!-- Phase 3 Profile Isolation -->
+    <string name="storage_status_isolated">Isolated Storage</string>
+    <string name="storage_status_shared">Shared Storage</string>
+    <string name="storage_status_unsupported">Unsupported</string>
+    <string name="profile_clear_cookies">Clear Profile Cookies</string>
+    <string name="profile_clear_web_storage">Clear Profile Site Storage</string>
+    <string name="profile_storage_manage">Profile Storage</string>
+    <string name="profile_isolated_disclaimer">Isolates cookies, localStorage, IndexedDB, and web cache per session via AndroidX WebKit Multi-Profile. Does not isolate IP address, proxy routing, or browser fingerprint.</string>
+    <string name="profile_shared_warning">WebKit MULTI_PROFILE is unavailable on this device. All browser sessions share cookies and website data. Clearing shared data affects every session.</string>
 </resources>

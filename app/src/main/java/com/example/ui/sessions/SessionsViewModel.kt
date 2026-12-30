@@ -3,16 +3,21 @@ package com.example.ui.sessions
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.domain.model.ActivitySeverity
 import com.example.domain.model.BrowserSession
 import com.example.domain.model.InputValidator
 import com.example.domain.model.ProxyProfile
 import com.example.domain.model.SessionStatus
 import com.example.domain.model.SessionTab
 import com.example.domain.model.ValidationResult
+import com.example.domain.repository.ActivityLogRepository
 import com.example.domain.repository.ProxyRepository
 import com.example.domain.repository.SessionRepository
 import com.example.domain.repository.SettingsRepository
 import com.example.engine.WebBrowserEngine
+import com.example.engine.profile.ProfileOperationResult
+import com.example.engine.profile.ProfileStorageStatus
+import com.example.engine.profile.WebKitProfileNaming
 import com.example.ui.state.UiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -23,7 +28,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -31,7 +35,8 @@ data class SessionsScreenData(
     val sessions: List<BrowserSession>,
     val proxies: List<ProxyProfile>,
     val compactCards: Boolean,
-    val confirmBeforeDelete: Boolean
+    val confirmBeforeDelete: Boolean,
+    val deviceStorageStatus: ProfileStorageStatus = ProfileStorageStatus.SHARED_STORAGE
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -39,7 +44,8 @@ class SessionsViewModel(
     private val sessionRepository: SessionRepository,
     private val proxyRepository: ProxyRepository,
     private val settingsRepository: SettingsRepository,
-    private val webBrowserEngine: WebBrowserEngine? = null
+    private val webBrowserEngine: WebBrowserEngine? = null,
+    private val activityLogRepository: ActivityLogRepository? = null
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -70,12 +76,15 @@ class SessionsViewModel(
                 proxyRepository.observeProxies(),
                 settingsRepository.observeSettings()
             ) { sessions, proxies, settings ->
+                val deviceStatus = webBrowserEngine?.inspectStatus()?.storageStatus
+                    ?: ProfileStorageStatus.SHARED_STORAGE
                 UiState.Success(
                     SessionsScreenData(
                         sessions = sessions,
                         proxies = proxies,
                         compactCards = settings.compactSessionCards,
-                        confirmBeforeDelete = settings.confirmBeforeDelete
+                        confirmBeforeDelete = settings.confirmBeforeDelete,
+                        deviceStorageStatus = deviceStatus
                     )
                 ) as UiState<SessionsScreenData>
             }.catch { error ->
@@ -90,6 +99,17 @@ class SessionsViewModel(
 
     fun observeTabsForSession(sessionId: Long): Flow<List<SessionTab>> =
         sessionRepository.observeTabsForSession(sessionId)
+
+    fun resolveProfileName(session: BrowserSession): String {
+        return webBrowserEngine?.getSessionProfileName(session.id, session.webkitProfileName)
+            ?: WebKitProfileNaming.resolveForSession(session.id, session.webkitProfileName)
+    }
+
+    fun resolveSessionStorageStatus(session: BrowserSession): ProfileStorageStatus {
+        return webBrowserEngine?.getSessionStorageStatus(session.id)
+            ?: ProfileStorageStatus.fromKey(session.storageMode)
+            ?: ProfileStorageStatus.SHARED_STORAGE
+    }
 
     fun onSearchQueryChange(query: String) {
         _searchQuery.value = query
@@ -129,6 +149,8 @@ class SessionsViewModel(
 
         viewModelScope.launch {
             runCatching {
+                val deviceStorageKey = webBrowserEngine?.inspectStatus()?.storageStatus?.storageModeKey
+                    ?: "UNASSIGNED"
                 if (editingId == null || editingId == 0L) {
                     sessionRepository.createSession(
                         BrowserSession(
@@ -139,12 +161,17 @@ class SessionsViewModel(
                             proxyProfileId = proxyProfileId,
                             status = status,
                             notes = notes.trim(),
-                            isPinned = isPinned
+                            isPinned = isPinned,
+                            storageMode = deviceStorageKey
                         )
                     )
                     _snackbarMessage.value = "Session \"${name.trim()}\" created."
                 } else {
                     val existing = sessionRepository.getSessionById(editingId)
+                    val preservedProfileName = WebKitProfileNaming.resolveForSession(
+                        sessionId = editingId,
+                        persistedProfileName = existing?.webkitProfileName
+                    )
                     sessionRepository.updateSession(
                         BrowserSession(
                             id = editingId,
@@ -156,6 +183,10 @@ class SessionsViewModel(
                             status = status,
                             notes = notes.trim(),
                             isPinned = isPinned,
+                            activeTabId = existing?.activeTabId,
+                            lastOpenedAtMillis = existing?.lastOpenedAtMillis,
+                            webkitProfileName = preservedProfileName,
+                            storageMode = existing?.storageMode ?: deviceStorageKey,
                             createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis()
                         )
                     )
@@ -172,15 +203,128 @@ class SessionsViewModel(
     fun deleteSession(session: BrowserSession) {
         viewModelScope.launch {
             runCatching {
-                webBrowserEngine?.releaseSession(session.id)
+                val profileName = resolveProfileName(session)
+                val profileDeletionResult = webBrowserEngine?.deleteProfileData(
+                    sessionId = session.id,
+                    profileName = profileName,
+                    releaseActiveWebViewsFirst = true
+                )
+
+                if (profileDeletionResult is ProfileOperationResult.BlockedActiveWebViews) {
+                    _snackbarMessage.value = profileDeletionResult.reason
+                    return@runCatching
+                }
+
                 sessionRepository.deleteSession(session.id, session.name)
                 if (_expandedSessionId.value == session.id) {
                     _expandedSessionId.value = null
                 }
-            }.onSuccess {
-                _snackbarMessage.value = "Deleted \"${session.name}\"."
+
+                when (profileDeletionResult) {
+                    is ProfileOperationResult.Success -> {
+                        activityLogRepository?.log(
+                            category = "PROFILE",
+                            message = profileDeletionResult.message,
+                            severity = ActivitySeverity.WARNING
+                        )
+                        _snackbarMessage.value = "Deleted \"${session.name}\" and its isolated WebKit profile."
+                    }
+                    is ProfileOperationResult.UnsupportedFallback -> {
+                        _snackbarMessage.value = "Deleted \"${session.name}\" (shared cookies kept for other sessions)."
+                    }
+                    is ProfileOperationResult.Failure -> {
+                        activityLogRepository?.log(
+                            category = "PROFILE",
+                            message = profileDeletionResult.reason,
+                            severity = ActivitySeverity.ERROR
+                        )
+                        _snackbarMessage.value = "Deleted \"${session.name}\", but WebKit profile cleanup reported: ${profileDeletionResult.reason}"
+                    }
+                    else -> {
+                        _snackbarMessage.value = "Deleted \"${session.name}\"."
+                    }
+                }
             }.onFailure { error ->
                 _snackbarMessage.value = error.message ?: "Failed to delete session."
+            }
+        }
+    }
+
+    fun clearSessionProfileCookies(session: BrowserSession) {
+        val engine = webBrowserEngine ?: return
+        val profileName = resolveProfileName(session)
+        engine.clearProfileCookies(session.id, profileName) { result ->
+            viewModelScope.launch {
+                when (result) {
+                    is ProfileOperationResult.Success -> {
+                        activityLogRepository?.log(
+                            category = "PROFILE",
+                            message = result.message,
+                            severity = ActivitySeverity.INFO
+                        )
+                        _snackbarMessage.value = "Cleared cookies for \"${session.name}\" ($profileName)."
+                    }
+                    is ProfileOperationResult.UnsupportedFallback -> {
+                        _snackbarMessage.value = result.reason
+                    }
+                    is ProfileOperationResult.BlockedActiveWebViews -> {
+                        _snackbarMessage.value = result.reason
+                    }
+                    is ProfileOperationResult.Failure -> {
+                        activityLogRepository?.log(
+                            category = "PROFILE",
+                            message = result.reason,
+                            severity = ActivitySeverity.ERROR
+                        )
+                        _snackbarMessage.value = result.reason
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearSessionProfileWebStorage(session: BrowserSession) {
+        val engine = webBrowserEngine ?: return
+        val profileName = resolveProfileName(session)
+        val result = engine.clearProfileWebStorage(session.id, profileName)
+        viewModelScope.launch {
+            when (result) {
+                is ProfileOperationResult.Success -> {
+                    activityLogRepository?.log(
+                        category = "PROFILE",
+                        message = result.message,
+                        severity = ActivitySeverity.INFO
+                    )
+                    _snackbarMessage.value = "Cleared site storage for \"${session.name}\" ($profileName)."
+                }
+                is ProfileOperationResult.UnsupportedFallback -> {
+                    _snackbarMessage.value = result.reason
+                }
+                is ProfileOperationResult.BlockedActiveWebViews -> {
+                    _snackbarMessage.value = result.reason
+                }
+                is ProfileOperationResult.Failure -> {
+                    activityLogRepository?.log(
+                        category = "PROFILE",
+                        message = result.reason,
+                        severity = ActivitySeverity.ERROR
+                    )
+                    _snackbarMessage.value = result.reason
+                }
+            }
+        }
+    }
+
+    fun clearSharedBrowsingData() {
+        val engine = webBrowserEngine ?: return
+        engine.clearSharedBrowsingData {
+            viewModelScope.launch {
+                activityLogRepository?.log(
+                    category = "BROWSER",
+                    message = "Cleared shared WebView cookies and site data across all sessions",
+                    severity = ActivitySeverity.WARNING
+                )
+                _snackbarMessage.value = "Cleared shared cookies and website storage across all sessions."
             }
         }
     }
@@ -270,7 +414,8 @@ class SessionsViewModel(
             sessionRepository: SessionRepository,
             proxyRepository: ProxyRepository,
             settingsRepository: SettingsRepository,
-            webBrowserEngine: WebBrowserEngine? = null
+            webBrowserEngine: WebBrowserEngine? = null,
+            activityLogRepository: ActivityLogRepository? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -278,7 +423,8 @@ class SessionsViewModel(
                     sessionRepository = sessionRepository,
                     proxyRepository = proxyRepository,
                     settingsRepository = settingsRepository,
-                    webBrowserEngine = webBrowserEngine
+                    webBrowserEngine = webBrowserEngine,
+                    activityLogRepository = activityLogRepository
                 ) as T
             }
         }

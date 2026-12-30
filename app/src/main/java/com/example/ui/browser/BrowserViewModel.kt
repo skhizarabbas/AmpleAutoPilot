@@ -15,6 +15,8 @@ import com.example.engine.WebBrowserEngine
 import com.example.engine.browser.BrowserTabRuntimeState
 import com.example.engine.browser.BrowserUrlValidator
 import com.example.engine.browser.UrlValidationResult
+import com.example.engine.profile.ProfileOperationResult
+import com.example.engine.profile.ProfileStorageStatus
 import com.example.ui.state.UiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +35,9 @@ data class BrowserWorkspaceData(
     val tabs: List<SessionTab>,
     val activeTab: SessionTab?,
     val activeTabRuntime: BrowserTabRuntimeState?,
-    val engineStatus: EngineStatus
+    val engineStatus: EngineStatus,
+    val profileName: String,
+    val storageStatus: ProfileStorageStatus
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -51,11 +55,32 @@ class BrowserViewModel(
     private val _addressError = MutableStateFlow<String?>(null)
     val addressError: StateFlow<String?> = _addressError.asStateFlow()
 
+    private val _sessionStorageStatus = MutableStateFlow(
+        browserEngine.getSessionStorageStatus(sessionId)
+    )
+
     private val retryTrigger = MutableStateFlow(0)
 
     init {
         viewModelScope.launch {
-            runCatching { sessionRepository.markSessionOpened(sessionId) }
+            runCatching {
+                val existing = sessionRepository.getSessionById(sessionId)
+                val profileName = browserEngine.getSessionProfileName(
+                    sessionId = sessionId,
+                    persistedName = existing?.webkitProfileName
+                )
+                val status = browserEngine.prepareSessionProfile(
+                    sessionId = sessionId,
+                    persistedName = profileName
+                )
+                _sessionStorageStatus.value = status
+                sessionRepository.updateSessionProfileMetadata(
+                    sessionId = sessionId,
+                    profileName = profileName,
+                    storageMode = status.storageModeKey
+                )
+                sessionRepository.markSessionOpened(sessionId)
+            }
         }
         viewModelScope.launch {
             settingsRepository.observeSettings().collect { settings ->
@@ -81,12 +106,19 @@ class BrowserViewModel(
         .flatMapLatest {
             combine(
                 sessionRepository.observeSessionById(sessionId),
-                sessionRepository.observeTabsForSession(sessionId)
-            ) { session, tabs -> session to tabs }
-                .flatMapLatest { (session, tabs) ->
+                sessionRepository.observeTabsForSession(sessionId),
+                _sessionStorageStatus
+            ) { session, tabs, liveStatus -> Triple(session, tabs, liveStatus) }
+                .flatMapLatest { (session, tabs, liveStatus) ->
                     if (session == null) {
                         flowOf(UiState.Error("Session #$sessionId could not be found in local storage."))
                     } else {
+                        val profileName = browserEngine.getSessionProfileName(
+                            sessionId = session.id,
+                            persistedName = session.webkitProfileName
+                        )
+                        val resolvedStatus = browserEngine.getSessionStorageStatus(session.id)
+                            .takeIf { it != liveStatus } ?: liveStatus
                         val resolvedActiveTab = resolveActiveTab(session, tabs)
                         if (resolvedActiveTab == null) {
                             flowOf(
@@ -96,7 +128,9 @@ class BrowserViewModel(
                                         tabs = tabs,
                                         activeTab = null,
                                         activeTabRuntime = null,
-                                        engineStatus = browserEngine.inspectStatus()
+                                        engineStatus = browserEngine.inspectStatus(),
+                                        profileName = profileName,
+                                        storageStatus = resolvedStatus
                                     )
                                 )
                             )
@@ -107,13 +141,16 @@ class BrowserViewModel(
                                 initialUrl = resolvedActiveTab.url,
                                 initialTitle = resolvedActiveTab.title
                             ).combine(flowOf(resolvedActiveTab)) { runtime, activeTab ->
+                                val latestStatus = browserEngine.getSessionStorageStatus(session.id)
                                 UiState.Success(
                                     BrowserWorkspaceData(
                                         session = session,
                                         tabs = tabs,
                                         activeTab = activeTab,
                                         activeTabRuntime = runtime,
-                                        engineStatus = browserEngine.inspectStatus()
+                                        engineStatus = browserEngine.inspectStatus(),
+                                        profileName = profileName,
+                                        storageStatus = latestStatus
                                     )
                                 ) as UiState<BrowserWorkspaceData>
                             }
@@ -258,15 +295,82 @@ class BrowserViewModel(
         }
     }
 
+    fun clearProfileCookies() {
+        val currentData = (uiState.value as? UiState.Success)?.data
+        val profileName = currentData?.profileName
+            ?: browserEngine.getSessionProfileName(sessionId)
+        browserEngine.clearProfileCookies(sessionId, profileName) { result ->
+            viewModelScope.launch {
+                when (result) {
+                    is ProfileOperationResult.Success -> {
+                        activityLogRepository.log(
+                            category = "PROFILE",
+                            message = result.message,
+                            severity = ActivitySeverity.INFO
+                        )
+                        _snackbarMessage.value = result.message
+                    }
+                    is ProfileOperationResult.UnsupportedFallback -> {
+                        _snackbarMessage.value = result.reason
+                    }
+                    is ProfileOperationResult.BlockedActiveWebViews -> {
+                        _snackbarMessage.value = result.reason
+                    }
+                    is ProfileOperationResult.Failure -> {
+                        activityLogRepository.log(
+                            category = "PROFILE",
+                            message = result.reason,
+                            severity = ActivitySeverity.ERROR
+                        )
+                        _snackbarMessage.value = result.reason
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearProfileWebStorage() {
+        val currentData = (uiState.value as? UiState.Success)?.data
+        val profileName = currentData?.profileName
+            ?: browserEngine.getSessionProfileName(sessionId)
+        val result = browserEngine.clearProfileWebStorage(sessionId, profileName)
+        viewModelScope.launch {
+            when (result) {
+                is ProfileOperationResult.Success -> {
+                    activityLogRepository.log(
+                        category = "PROFILE",
+                        message = result.message,
+                        severity = ActivitySeverity.INFO
+                    )
+                    _snackbarMessage.value = result.message
+                }
+                is ProfileOperationResult.UnsupportedFallback -> {
+                    _snackbarMessage.value = result.reason
+                }
+                is ProfileOperationResult.BlockedActiveWebViews -> {
+                    _snackbarMessage.value = result.reason
+                }
+                is ProfileOperationResult.Failure -> {
+                    activityLogRepository.log(
+                        category = "PROFILE",
+                        message = result.reason,
+                        severity = ActivitySeverity.ERROR
+                    )
+                    _snackbarMessage.value = result.reason
+                }
+            }
+        }
+    }
+
     fun clearSharedBrowsingData() {
         browserEngine.clearSharedBrowsingData {
             viewModelScope.launch {
                 activityLogRepository.log(
                     category = "BROWSER",
-                    message = "Cleared shared process WebView cookies, cache, and site data",
-                    severity = ActivitySeverity.INFO
+                    message = "Cleared shared process WebView cookies, cache, and site data (all sessions)",
+                    severity = ActivitySeverity.WARNING
                 )
-                _snackbarMessage.value = "Cleared shared WebView cookies and site data."
+                _snackbarMessage.value = "Cleared shared WebView cookies and site data across all sessions."
             }
         }
     }

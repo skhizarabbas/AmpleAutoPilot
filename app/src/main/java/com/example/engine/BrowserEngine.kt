@@ -4,6 +4,8 @@ import com.example.domain.model.BrowserSession
 import com.example.domain.model.SessionTab
 import com.example.engine.browser.BrowserTabRuntimeState
 import com.example.engine.browser.ProfileStorageModel
+import com.example.engine.profile.ProfileOperationResult
+import com.example.engine.profile.ProfileStorageStatus
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -25,7 +27,7 @@ interface BrowserEngine {
 }
 
 /**
- * Extended Phase 2 runtime interface implemented by real interactive browser engines
+ * Extended Phase 2/3 runtime interface implemented by real interactive browser engines
  * while keeping UI and ViewModels completely decoupled from Android WebView internals.
  */
 interface WebBrowserEngine : BrowserEngine {
@@ -63,11 +65,36 @@ interface WebBrowserEngine : BrowserEngine {
     fun setMetadataPersistenceCallback(
         callback: ((tabId: Long, title: String, url: String, canGoBack: Boolean, canGoForward: Boolean) -> Unit)?
     )
+
+    // Phase 3: AndroidX WebKit Multi-Profile isolation & lifecycle APIs
+    fun isMultiProfileSupported(): Boolean
+
+    fun getSessionStorageStatus(sessionId: Long): ProfileStorageStatus
+
+    fun getSessionProfileName(sessionId: Long, persistedName: String? = null): String
+
+    fun prepareSessionProfile(sessionId: Long, persistedName: String? = null): ProfileStorageStatus
+
+    fun clearProfileCookies(
+        sessionId: Long,
+        profileName: String,
+        onComplete: (ProfileOperationResult) -> Unit
+    )
+
+    fun clearProfileWebStorage(sessionId: Long, profileName: String): ProfileOperationResult
+
+    fun deleteProfileData(
+        sessionId: Long,
+        profileName: String,
+        releaseActiveWebViewsFirst: Boolean = false
+    ): ProfileOperationResult
+
+    fun activeWebViewCountForSession(sessionId: Long): Int
 }
 
 enum class EngineReadiness(val label: String) {
     PLANNED_PHASE_2("Interface Only · Phase 2+"),
-    READY("Active · Phase 2 Runtime"),
+    READY("Active · Phase 3 Runtime"),
     DEGRADED("Degraded")
 }
 
@@ -78,7 +105,8 @@ data class EngineStatus(
     val summary: String,
     val supportsIsolation: Boolean = false,
     val supportsFingerprintProtection: Boolean = false,
-    val storageModel: ProfileStorageModel = ProfileStorageModel.UNINITIALIZED
+    val storageModel: ProfileStorageModel = ProfileStorageModel.UNINITIALIZED,
+    val storageStatus: ProfileStorageStatus = ProfileStorageStatus.SHARED_STORAGE
 )
 
 sealed interface EngineResult<out T> {

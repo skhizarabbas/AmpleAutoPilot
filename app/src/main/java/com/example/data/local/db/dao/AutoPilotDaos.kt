@@ -89,6 +89,22 @@ interface BrowserSessionDao {
     @Query("UPDATE browser_sessions SET last_opened_at_millis = :lastOpenedAt, updated_at_millis = :updatedAt WHERE id = :sessionId")
     suspend fun updateLastOpened(sessionId: Long, lastOpenedAt: Long, updatedAt: Long)
 
+    @Query(
+        """
+        UPDATE browser_sessions
+        SET webkit_profile_name = :profileName,
+            storage_mode = :storageMode,
+            updated_at_millis = :updatedAt
+        WHERE id = :sessionId
+        """
+    )
+    suspend fun updateProfileStorageInfo(
+        sessionId: Long,
+        profileName: String,
+        storageMode: String,
+        updatedAt: Long
+    )
+
     @Query("DELETE FROM browser_sessions WHERE id = :id")
     suspend fun deleteById(id: Long)
 }

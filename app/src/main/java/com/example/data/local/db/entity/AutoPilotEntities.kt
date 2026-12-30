@@ -38,6 +38,10 @@ data class BrowserSessionEntity(
     val activeTabId: Long? = null,
     @ColumnInfo(name = "last_opened_at_millis")
     val lastOpenedAtMillis: Long? = null,
+    @ColumnInfo(name = "webkit_profile_name", defaultValue = "")
+    val webkitProfileName: String = "",
+    @ColumnInfo(name = "storage_mode", defaultValue = "UNASSIGNED")
+    val storageMode: String = "UNASSIGNED",
     @ColumnInfo(name = "created_at_millis")
     val createdAtMillis: Long = System.currentTimeMillis(),
     @ColumnInfo(name = "updated_at_millis")

@@ -373,9 +373,17 @@ fun AddTabDialog(
 @Composable
 fun DeleteSessionDialog(
     session: BrowserSession,
+    storageStatus: com.example.engine.profile.ProfileStorageStatus = com.example.engine.profile.ProfileStorageStatus.SHARED_STORAGE,
+    profileName: String = "",
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
+    val bodyText = if (storageStatus == com.example.engine.profile.ProfileStorageStatus.ISOLATED_STORAGE) {
+        "This permanently removes \"${session.name}\", all of its saved tabs, and deletes its isolated WebKit profile storage ($profileName) including cookies, localStorage, IndexedDB, and site cache."
+    } else {
+        "This permanently removes \"${session.name}\" and all of its saved tabs from local storage. Because this device uses shared WebView storage, shared cookies used by other sessions will NOT be wiped automatically."
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
@@ -387,7 +395,7 @@ fun DeleteSessionDialog(
         },
         text = {
             Text(
-                text = stringResource(R.string.sessions_delete_confirm_body, session.name),
+                text = bodyText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -407,6 +415,129 @@ fun DeleteSessionDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text(stringResource(R.string.action_cancel))
+            }
+        }
+    )
+}
+
+@Composable
+fun SessionProfileStorageDialog(
+    session: BrowserSession,
+    profileName: String,
+    storageStatus: com.example.engine.profile.ProfileStorageStatus,
+    onClearProfileCookies: () -> Unit,
+    onClearProfileWebStorage: () -> Unit,
+    onClearSharedData: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isIsolated = storageStatus == com.example.engine.profile.ProfileStorageStatus.ISOLATED_STORAGE
+    var confirmSharedWipe by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = {
+            Text(
+                text = "Profile Storage · ${session.name}",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Storage Mode: ${storageStatus.label}",
+                    style = com.example.ui.theme.MonoCodeStyle,
+                    color = when (storageStatus) {
+                        com.example.engine.profile.ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondary
+                        com.example.engine.profile.ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiary
+                        com.example.engine.profile.ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
+                    }
+                )
+                Text(
+                    text = "WebKit Profile: $profileName",
+                    style = com.example.ui.theme.MonoCodeStyle,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                if (isIsolated) {
+                    Text(
+                        text = stringResource(R.string.profile_isolated_disclaimer),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            onClearProfileCookies()
+                            onDismiss()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("session_clear_profile_cookies_${session.id}")
+                    ) {
+                        Text(stringResource(R.string.profile_clear_cookies))
+                    }
+                    Button(
+                        onClick = {
+                            onClearProfileWebStorage()
+                            onDismiss()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("session_clear_profile_storage_${session.id}")
+                    ) {
+                        Text(stringResource(R.string.profile_clear_web_storage))
+                    }
+                } else {
+                    Text(
+                        text = stringResource(R.string.profile_shared_warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!confirmSharedWipe) {
+                        Button(
+                            onClick = { confirmSharedWipe = true },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("session_request_clear_shared_${session.id}")
+                        ) {
+                            Text(stringResource(R.string.browser_clear_site_data))
+                        }
+                    } else {
+                        Text(
+                            text = "Confirm: this wipes cookies and site storage for ALL browser sessions on this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Button(
+                            onClick = {
+                                onClearSharedData()
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("session_confirm_clear_shared_${session.id}")
+                        ) {
+                            Text("Confirm Clear All Shared Data")
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
             }
         }
     )

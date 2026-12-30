@@ -25,6 +25,7 @@ import com.example.domain.repository.DashboardRepository
 import com.example.domain.repository.ProxyRepository
 import com.example.domain.repository.SessionRepository
 import com.example.domain.repository.SettingsRepository
+import com.example.engine.profile.WebKitProfileNaming
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
@@ -83,6 +84,13 @@ class RoomSessionRepository(
                 createdAtMillis = now
             ).toEntity()
         )
+        val profileName = WebKitProfileNaming.resolveForSession(id, session.webkitProfileName)
+        sessionDao.updateProfileStorageInfo(
+            sessionId = id,
+            profileName = profileName,
+            storageMode = session.storageMode.ifBlank { "UNASSIGNED" },
+            updatedAt = now
+        )
         sessionDao.updateActiveTab(
             sessionId = id,
             activeTabId = initialTabId,
@@ -91,7 +99,7 @@ class RoomSessionRepository(
         )
         activityLogRepository.log(
             category = "SESSION",
-            message = "Created session \"${session.name.trim()}\" (${session.profileGroup.trim().ifEmpty { "Default" }})"
+            message = "Created session \"${session.name.trim()}\" (${session.profileGroup.trim().ifEmpty { "Default" }}) · profile $profileName"
         )
         return id
     }
@@ -215,6 +223,20 @@ class RoomSessionRepository(
     override suspend fun markSessionOpened(sessionId: Long) {
         val now = System.currentTimeMillis()
         sessionDao.updateLastOpened(sessionId, now, now)
+    }
+
+    override suspend fun updateSessionProfileMetadata(
+        sessionId: Long,
+        profileName: String,
+        storageMode: String
+    ) {
+        val resolvedName = WebKitProfileNaming.resolveForSession(sessionId, profileName)
+        sessionDao.updateProfileStorageInfo(
+            sessionId = sessionId,
+            profileName = resolvedName,
+            storageMode = storageMode,
+            updatedAt = System.currentTimeMillis()
+        )
     }
 }
 

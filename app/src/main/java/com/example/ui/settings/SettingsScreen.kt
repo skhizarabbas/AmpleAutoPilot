@@ -234,13 +234,13 @@ fun SettingsScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "Phase 2 Browser Runtime · Offline-First Architecture · Zero Mandatory Cloud Backend",
+                                        text = "Phase 3 Profile Isolation · Offline-First Architecture · Zero Mandatory Cloud Backend",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "BrowserEngine: ${data.browserEngineStatus.readiness.label} (${data.browserEngineStatus.storageModel.label})",
+                                        text = "BrowserEngine: ${data.browserEngineStatus.readiness.label} (${data.browserEngineStatus.storageStatus.label})",
                                         style = MonoCodeStyle,
                                         color = MaterialTheme.colorScheme.secondary
                                     )
@@ -250,7 +250,7 @@ fun SettingsScreen(
                                         color = MaterialTheme.colorScheme.tertiary
                                     )
                                     Text(
-                                        text = "Schema: Room v3 (MIGRATION_1_2, MIGRATION_2_3) · Min SDK 24 · Target SDK 36",
+                                        text = "Schema: Room v4 (MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4) · Min SDK 24 · Target SDK 36",
                                         style = MonoCodeStyle,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
