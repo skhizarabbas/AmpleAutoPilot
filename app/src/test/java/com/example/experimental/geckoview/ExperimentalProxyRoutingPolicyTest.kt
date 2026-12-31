@@ -465,4 +465,121 @@ class ExperimentalProxyRoutingPolicyTest {
         assertTrue(yaml.contains("network.proxy.socks_remote_dns: true"))
         assertTrue(yaml.contains("media.peerconnection.ice.proxy_only: true"))
     }
+
+    @Test
+    fun duplicateCookieStoreIdOwnershipRejectsBothSessionsOrderIndependentlyAndPreservesTabRouting() {
+        val proxyA = ExperimentalProxyConfig(ExperimentalProxyProtocol.HTTP, "10.0.0.11", 8080)
+        val proxyB = ExperimentalProxyConfig(ExperimentalProxyProtocol.SOCKS5, "10.0.0.22", 1080)
+        val routes = mapOf("session_a" to proxyA, "session_b" to proxyB)
+        val tabMap = mapOf(101 to "session_a", 202 to "session_b")
+
+        // Distinct non-generic cookieStoreIds map cleanly to their respective sessions
+        val distinct = ExperimentalProxyRoutingPolicy.buildUniqueCookieStoreOwnership(
+            mapOf("session_a" to "store-a", "session_b" to "store-b")
+        )
+        assertEquals(mapOf("store-a" to "session_a", "store-b" to "session_b"), distinct.uniqueOwnerByCookieStoreId)
+        assertTrue(distinct.collidedOwnersByCookieStoreId.isEmpty())
+
+        // Duplicate cookieStoreId rejected for BOTH sessions regardless of map insertion order
+        val collisionAB = ExperimentalProxyRoutingPolicy.buildUniqueCookieStoreOwnership(
+            linkedMapOf("session_a" to "store-shared", "session_b" to "store-shared")
+        )
+        val collisionBA = ExperimentalProxyRoutingPolicy.buildUniqueCookieStoreOwnership(
+            linkedMapOf("session_b" to "store-shared", "session_a" to "store-shared")
+        )
+        assertTrue(collisionAB.uniqueOwnerByCookieStoreId.isEmpty())
+        assertTrue(collisionBA.uniqueOwnerByCookieStoreId.isEmpty())
+        assertEquals(listOf("session_a", "session_b"), collisionAB.collidedOwnersByCookieStoreId["store-shared"])
+        assertEquals(listOf("session_a", "session_b"), collisionBA.collidedOwnersByCookieStoreId["store-shared"])
+
+        // Trusted tabId still resolves to Session A despite collided cookieStoreId
+        val tabMatched = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 101,
+            cookieStoreId = "store-shared",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = collisionAB.uniqueOwnerByCookieStoreId,
+            collidedCookieStoreIds = collisionAB.collidedOwnersByCookieStoreId.keys
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.Proxied
+        assertEquals("session_a", tabMatched.sessionId)
+        assertEquals("tabId", tabMatched.matchedBy)
+
+        // Unknown tabId with collided cookieStoreId is unmapped and blocked fail-closed
+        val unknownTabBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 999,
+            cookieStoreId = "store-shared",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = collisionAB.uniqueOwnerByCookieStoreId,
+            collidedCookieStoreIds = collisionAB.collidedOwnersByCookieStoreId.keys
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertNull(unknownTabBlocked.sessionId)
+        assertEquals("unmapped_ambiguous_cookie_store", unknownTabBlocked.matchedBy)
+
+        // Background request (tabId=-1) with collided cookieStoreId is also blocked fail-closed
+        val bgBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = -1,
+            cookieStoreId = "store-shared",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = collisionAB.uniqueOwnerByCookieStoreId,
+            collidedCookieStoreIds = collisionAB.collidedOwnersByCookieStoreId.keys
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertNull(bgBlocked.sessionId)
+        assertTrue(bgBlocked.isBackgroundRequest)
+        assertEquals("unmapped_background_ambiguous_cookie_store", bgBlocked.matchedBy)
+
+        // Closing Session B allows Session A to claim store-shared uniquely
+        val afterCloseB = ExperimentalProxyRoutingPolicy.buildUniqueCookieStoreOwnership(
+            mapOf("session_a" to "store-shared")
+        )
+        assertEquals(mapOf("store-shared" to "session_a"), afterCloseB.uniqueOwnerByCookieStoreId)
+        assertTrue(afterCloseB.collidedOwnersByCookieStoreId.isEmpty())
+
+        // Changing Session B to store-b resolves the collision cleanly
+        val afterChangeB = ExperimentalProxyRoutingPolicy.buildUniqueCookieStoreOwnership(
+            mapOf("session_a" to "store-shared", "session_b" to "store-b")
+        )
+        assertEquals(
+            mapOf("store-shared" to "session_a", "store-b" to "session_b"),
+            afterChangeB.uniqueOwnerByCookieStoreId
+        )
+        assertTrue(afterChangeB.collidedOwnersByCookieStoreId.isEmpty())
+
+        // Generic stores are always excluded from ownership and never trigger collisions
+        val generics = ExperimentalProxyRoutingPolicy.buildUniqueCookieStoreOwnership(
+            mapOf("session_a" to "firefox-default", "session_b" to "firefox-default")
+        )
+        assertTrue(generics.uniqueOwnerByCookieStoreId.isEmpty())
+        assertTrue(generics.collidedOwnersByCookieStoreId.isEmpty())
+    }
+
+    @Test
+    fun syncRoutesPayloadOmitsObservedCookieStoreIdForUnboundOrClosedSessions() {
+        val sessions = mapOf(
+            ExperimentalSessionSlot.SESSION_A to ExperimentalSessionState(
+                slot = ExperimentalSessionSlot.SESSION_A,
+                isOpen = true,
+                handshakeState = ExperimentalHandshakeState.BOUND,
+                boundTabId = 10,
+                observedCookieStoreId = "store-a"
+            ),
+            ExperimentalSessionSlot.SESSION_B to ExperimentalSessionState(
+                slot = ExperimentalSessionSlot.SESSION_B,
+                isOpen = false,
+                handshakeState = ExperimentalHandshakeState.UNBOUND,
+                boundTabId = null,
+                observedCookieStoreId = "stale-store-a"
+            )
+        )
+        val payload = ExperimentalProxyRoutingPolicy.buildSyncRoutesPayload(
+            sessions = sessions,
+            globalFailClosedForUnmapped = true
+        )
+        val routes = payload.getJSONArray("routes")
+        assertEquals("store-a", routes.getJSONObject(0).getString("observedCookieStoreId"))
+        assertTrue(routes.getJSONObject(0).getBoolean("isOpen"))
+        assertEquals("", routes.getJSONObject(1).getString("observedCookieStoreId"))
+        assertFalse(routes.getJSONObject(1).getBoolean("isOpen"))
+    }
 }

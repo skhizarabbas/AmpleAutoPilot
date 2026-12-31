@@ -61,8 +61,44 @@ object ExperimentalProxyRoutingPolicy {
         data class Cancel(val reason: String) : AuthDecision
     }
 
+    data class CookieStoreOwnershipResult(
+        val uniqueOwnerByCookieStoreId: Map<String, String>,
+        val collidedOwnersByCookieStoreId: Map<String, List<String>>
+    )
+
     fun isGenericCookieStoreId(cookieStoreId: String?): Boolean =
         cookieStoreId.isNullOrBlank() || GENERIC_COOKIE_STORE_IDS.contains(cookieStoreId.trim())
+
+    /**
+     * Deterministically builds unique non-generic cookieStoreId ownership from authoritative
+     * per-session observations. If two or more sessions report the same non-generic cookieStoreId,
+     * it is excluded from [CookieStoreOwnershipResult.uniqueOwnerByCookieStoreId] for ALL colliding
+     * sessions and recorded in [CookieStoreOwnershipResult.collidedOwnersByCookieStoreId].
+     */
+    fun buildUniqueCookieStoreOwnership(
+        observedCookieStoreIdBySessionId: Map<String, String>
+    ): CookieStoreOwnershipResult {
+        val ownersByStore = linkedMapOf<String, LinkedHashSet<String>>()
+        observedCookieStoreIdBySessionId.forEach { (sessionId, rawStoreId) ->
+            val storeId = rawStoreId.trim()
+            if (sessionId.isBlank() || isGenericCookieStoreId(storeId)) return@forEach
+            ownersByStore.getOrPut(storeId) { linkedSetOf() }.add(sessionId)
+        }
+
+        val unique = linkedMapOf<String, String>()
+        val collided = linkedMapOf<String, List<String>>()
+        ownersByStore.forEach { (storeId, owners) ->
+            if (owners.size == 1) {
+                unique[storeId] = owners.first()
+            } else if (owners.size > 1) {
+                collided[storeId] = owners.sorted()
+            }
+        }
+        return CookieStoreOwnershipResult(
+            uniqueOwnerByCookieStoreId = unique,
+            collidedOwnersByCookieStoreId = collided
+        )
+    }
 
     fun validateProxyConfig(config: ExperimentalProxyConfig): ExperimentalValidationResult {
         if (!config.enabled) {
@@ -107,15 +143,21 @@ object ExperimentalProxyRoutingPolicy {
         routesBySessionId: Map<String, ExperimentalProxyConfig>,
         sessionIdByTabId: Map<Int, String>,
         sessionIdByUniqueCookieStoreId: Map<String, String>,
-        globalFailClosedForUnmapped: Boolean = true
+        globalFailClosedForUnmapped: Boolean = true,
+        collidedCookieStoreIds: Set<String> = emptySet()
     ): RouteResolution {
         val isBackground = tabId < 0
+        val normalizedStoreId = cookieStoreId.trim()
+        val isCollidedStore = normalizedStoreId.isNotEmpty() && collidedCookieStoreIds.contains(normalizedStoreId)
         val (sessionId, matchedBy) = when {
             tabId >= 0 && sessionIdByTabId.containsKey(tabId) ->
                 sessionIdByTabId[tabId] to "tabId"
-            !isGenericCookieStoreId(cookieStoreId) &&
-                sessionIdByUniqueCookieStoreId.containsKey(cookieStoreId) ->
-                sessionIdByUniqueCookieStoreId[cookieStoreId] to "cookieStoreId"
+            !isGenericCookieStoreId(normalizedStoreId) &&
+                !isCollidedStore &&
+                sessionIdByUniqueCookieStoreId.containsKey(normalizedStoreId) ->
+                sessionIdByUniqueCookieStoreId[normalizedStoreId] to "cookieStoreId"
+            isCollidedStore ->
+                null to if (isBackground) "unmapped_background_ambiguous_cookie_store" else "unmapped_ambiguous_cookie_store"
             else ->
                 null to if (isBackground) "unmapped_background" else "unmapped_tab"
         }
@@ -126,10 +168,13 @@ object ExperimentalProxyRoutingPolicy {
                     sessionId = null,
                     matchedBy = matchedBy,
                     isBackgroundRequest = isBackground,
-                    reason = if (isBackground) {
-                        "Background/Service Worker request (tabId=$tabId) has no unique session mapping; blocked fail-closed."
-                    } else {
-                        "Unmapped tab request (tabId=$tabId) blocked by fail-closed policy."
+                    reason = when {
+                        isCollidedStore ->
+                            "Ambiguous collided cookieStoreId '$normalizedStoreId' rejected for all sessions; blocked fail-closed."
+                        isBackground ->
+                            "Background/Service Worker request (tabId=$tabId) has no unique session mapping; blocked fail-closed."
+                        else ->
+                            "Unmapped tab request (tabId=$tabId) blocked by fail-closed policy."
                     }
                 )
             } else {
@@ -254,10 +299,18 @@ object ExperimentalProxyRoutingPolicy {
         val routesArray = JSONArray()
         sessions.values.forEach { state ->
             val proxy = state.assignedProxy
+            val authoritativeCookieStoreId = if (
+                state.isOpen && state.handshakeState == ExperimentalHandshakeState.BOUND
+            ) {
+                state.observedCookieStoreId.trim()
+            } else {
+                ""
+            }
             val routeObj = JSONObject().apply {
                 put("sessionId", state.slot.sessionId)
                 put("contextId", state.slot.contextId)
-                put("observedCookieStoreId", state.observedCookieStoreId)
+                put("isOpen", state.isOpen)
+                put("observedCookieStoreId", authoritativeCookieStoreId)
                 put("enabled", proxy?.enabled == true)
                 put("failClosed", proxy?.failClosed ?: true)
                 if (proxy != null && proxy.enabled) {

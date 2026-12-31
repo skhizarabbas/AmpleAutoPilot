@@ -1,0 +1,570 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const BACKGROUND_JS_PATH = path.resolve(
+  process.cwd(),
+  "app/src/main/assets/experimental_gecko_proxy_ext/background.js"
+);
+const BACKGROUND_JS_SOURCE = fs.readFileSync(BACKGROUND_JS_PATH, "utf8");
+
+/**
+ * Minimal deterministic WebExtension harness executing the real `background.js`
+ * source directly inside a clean Node.js `vm` context.
+ *
+ * NOTE: This tests the actual JavaScript router implementation against a mocked
+ * `browser.*` WebExtension API surface. It does NOT run native GeckoView (`libxul.so`)
+ * or prove physical-device network isolation.
+ */
+function createBackgroundHarness() {
+  const telemetry = [];
+  let nativeMessageListener = null;
+  let nativeDisconnectListener = null;
+  let runtimeMessageListener = null;
+  let onBeforeRequestListener = null;
+  let proxyOnRequestListener = null;
+  let onAuthRequiredListener = null;
+
+  const nativePort = {
+    onMessage: {
+      addListener(fn) {
+        nativeMessageListener = fn;
+      }
+    },
+    onDisconnect: {
+      addListener(fn) {
+        nativeDisconnectListener = fn;
+      }
+    },
+    postMessage(msg) {
+      telemetry.push(msg);
+    }
+  };
+
+  const browser = {
+    runtime: {
+      connectNative() {
+        return nativePort;
+      },
+      getURL(resourcePath) {
+        return `moz-extension://test-ext-uuid/${resourcePath}`;
+      },
+      onMessage: {
+        addListener(fn) {
+          runtimeMessageListener = fn;
+        }
+      }
+    },
+    privacy: {
+      network: {
+        webRTCIPHandlingPolicy: {
+          async set() {},
+          async get() {
+            return { value: "proxy_only", levelOfControl: "controlled_by_this_extension" };
+          }
+        }
+      }
+    },
+    webRequest: {
+      onBeforeRequest: {
+        addListener(fn) {
+          onBeforeRequestListener = fn;
+        }
+      },
+      onAuthRequired: {
+        addListener(fn) {
+          onAuthRequiredListener = fn;
+        }
+      },
+      onCompleted: { addListener() {} },
+      onErrorOccurred: { addListener() {} }
+    },
+    proxy: {
+      onRequest: {
+        addListener(fn) {
+          proxyOnRequestListener = fn;
+        }
+      },
+      onError: { addListener() {} }
+    }
+  };
+
+  const context = vm.createContext({
+    browser,
+    URL,
+    Date,
+    console,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise
+  });
+  vm.runInContext(BACKGROUND_JS_SOURCE, context, { filename: BACKGROUND_JS_PATH });
+
+  return {
+    telemetry,
+    clearTelemetry() {
+      telemetry.length = 0;
+    },
+    sendNativeCommand(cmd) {
+      assert.ok(nativeMessageListener, "native message listener must be registered");
+      nativeMessageListener(cmd);
+    },
+    disconnectNativePort() {
+      assert.ok(nativeDisconnectListener, "native disconnect listener must be registered");
+      nativeDisconnectListener();
+    },
+    async sendHandshake({ sessionId, nonce, tabId, cookieStoreId }) {
+      assert.ok(runtimeMessageListener, "runtime.onMessage listener must be registered");
+      return runtimeMessageListener(
+        { type: "poc_session_handshake", sessionId, nonce },
+        { tab: { id: tabId, cookieStoreId } }
+      );
+    },
+    onBeforeRequest(details) {
+      assert.ok(onBeforeRequestListener, "webRequest.onBeforeRequest listener must be registered");
+      return structuredClone(onBeforeRequestListener(details));
+    },
+    proxyOnRequest(details) {
+      assert.ok(proxyOnRequestListener, "proxy.onRequest listener must be registered");
+      return structuredClone(proxyOnRequestListener(details));
+    },
+    onAuthRequired(details) {
+      assert.ok(onAuthRequiredListener, "webRequest.onAuthRequired listener must be registered");
+      return structuredClone(onAuthRequiredListener(details));
+    }
+  };
+}
+
+function makeRoute(sessionId, overrides = {}) {
+  const isA = sessionId === "session_a";
+  return {
+    sessionId,
+    contextId: isA ? "ample_poc_session_a" : "ample_poc_session_b",
+    isOpen: true,
+    observedCookieStoreId: "",
+    enabled: true,
+    failClosed: true,
+    protocol: isA ? "HTTP" : "SOCKS5",
+    host: isA ? "10.0.0.11" : "10.0.0.22",
+    port: isA ? 8080 : 1080,
+    remoteDns: true,
+    username: isA ? "secretUserA" : "secretUserB",
+    password: isA ? "SuperSecretPassA!" : "SuperSecretPassB!",
+    ...overrides
+  };
+}
+
+test("1. Distinct non-generic cookieStoreIds map independently for Session A and Session B", () => {
+  const h = createBackgroundHarness();
+  h.clearTelemetry();
+
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-a" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-b" })
+    ]
+  });
+
+  // Zero collision events emitted
+  assert.equal(h.telemetry.filter((e) => e.type === "cookie_store_collision").length, 0);
+
+  // Unknown tabId falls back cleanly to distinct unique cookieStoreIds
+  const beforeA = h.onBeforeRequest({
+    url: "https://example.com/a",
+    tabId: -1,
+    cookieStoreId: "firefox-container-a",
+    type: "xmlhttprequest"
+  });
+  const proxyA = h.proxyOnRequest({
+    url: "https://example.com/a",
+    tabId: -1,
+    cookieStoreId: "firefox-container-a",
+    type: "xmlhttprequest"
+  });
+  assert.deepEqual(beforeA, {});
+  assert.equal(proxyA.host, "10.0.0.11");
+  assert.equal(proxyA.port, 8080);
+
+  const proxyB = h.proxyOnRequest({
+    url: "https://example.com/b",
+    tabId: -1,
+    cookieStoreId: "firefox-container-b",
+    type: "xmlhttprequest"
+  });
+  assert.equal(proxyB.host, "10.0.0.22");
+  assert.equal(proxyB.port, 1080);
+});
+
+test("2. Duplicate cookieStoreId is rejected for BOTH sessions regardless of iteration order", () => {
+  // Check both [A, B] and [B, A] route orderings
+  for (const order of [
+    ["session_a", "session_b"],
+    ["session_b", "session_a"]
+  ]) {
+    const h = createBackgroundHarness();
+    h.clearTelemetry();
+
+    h.sendNativeCommand({
+      command: "sync_routes",
+      globalFailClosedForUnmapped: true,
+      routes: order.map((id) =>
+        makeRoute(id, { observedCookieStoreId: "firefox-container-shared" })
+      )
+    });
+
+    const collisions = h.telemetry.filter((e) => e.type === "cookie_store_collision");
+    assert.equal(collisions.length, 1);
+    assert.equal(collisions[0].cookieStoreId, "firefox-container-shared");
+    assert.equal(collisions[0].sessionId, null);
+
+    // Neither Session A nor Session B receives the collided cookieStoreId
+    const before = h.onBeforeRequest({
+      url: "https://example.com/leak-check?token=sensitive",
+      tabId: 999,
+      cookieStoreId: "firefox-container-shared",
+      type: "main_frame"
+    });
+    assert.deepEqual(before, { cancel: true });
+
+    const proxy = h.proxyOnRequest({
+      url: "https://example.com/leak-check?token=sensitive",
+      tabId: 999,
+      cookieStoreId: "firefox-container-shared",
+      type: "main_frame"
+    });
+    assert.deepEqual(proxy, { type: "http", host: "127.0.0.1", port: 1 });
+  }
+});
+
+test("3. Trusted Session A tabId still routes to Session A despite cookieStoreId collision", async () => {
+  const h = createBackgroundHarness();
+
+  // Bind Session A (tabId=10) and Session B (tabId=20) with the SAME non-generic cookieStoreId
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_a", nonce: "nA" });
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_b", nonce: "nB" });
+
+  const resA = await h.sendHandshake({
+    sessionId: "session_a",
+    nonce: "nA",
+    tabId: 10,
+    cookieStoreId: "firefox-container-shared"
+  });
+  const resB = await h.sendHandshake({
+    sessionId: "session_b",
+    nonce: "nB",
+    tabId: 20,
+    cookieStoreId: "firefox-container-shared"
+  });
+  assert.equal(resA.ok, true);
+  assert.equal(resB.ok, true);
+
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+
+  // Request with trusted Session A tabId=10 still resolves to Session A's proxy
+  const beforeA = h.onBeforeRequest({
+    url: "https://api.ipify.org",
+    tabId: 10,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+  const proxyA = h.proxyOnRequest({
+    url: "https://api.ipify.org",
+    tabId: 10,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+  assert.deepEqual(beforeA, {});
+  assert.equal(proxyA.host, "10.0.0.11");
+  assert.equal(proxyA.port, 8080);
+
+  // Request with trusted Session B tabId=20 still resolves to Session B's proxy
+  const proxyB = h.proxyOnRequest({
+    url: "https://api.ipify.org",
+    tabId: 20,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+  assert.equal(proxyB.host, "10.0.0.22");
+  assert.equal(proxyB.port, 1080);
+});
+
+test("4. Unknown tabId or background request with collided cookieStoreId is unmapped and fail-closed", () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+  h.clearTelemetry();
+
+  // Unknown tabId
+  const beforeTab = h.onBeforeRequest({
+    url: "https://example.org/data",
+    tabId: 777,
+    cookieStoreId: "firefox-container-shared",
+    type: "sub_frame"
+  });
+  assert.deepEqual(beforeTab, { cancel: true });
+
+  // Background / Service Worker request (tabId = -1)
+  const beforeBg = h.onBeforeRequest({
+    url: "https://example.org/sw.js",
+    tabId: -1,
+    cookieStoreId: "firefox-container-shared",
+    type: "script"
+  });
+  assert.deepEqual(beforeBg, { cancel: true });
+
+  const bgEvent = h.telemetry.find(
+    (e) => e.type === "background_request_blocked_fail_closed"
+  );
+  assert.ok(bgEvent);
+  assert.equal(bgEvent.sessionId, null);
+  assert.equal(bgEvent.matchedBy, "unmapped_background_ambiguous_cookie_store");
+});
+
+test("5. Generic cookieStoreIds ('', 'firefox-default', 'firefox-private') are always rejected", () => {
+  const h = createBackgroundHarness();
+  h.clearTelemetry();
+
+  for (const genericStore of ["", "firefox-default", "firefox-private", "   "]) {
+    h.sendNativeCommand({
+      command: "sync_routes",
+      globalFailClosedForUnmapped: true,
+      routes: [
+        makeRoute("session_a", { observedCookieStoreId: genericStore }),
+        makeRoute("session_b", { observedCookieStoreId: genericStore })
+      ]
+    });
+
+    // Generic stores should not be treated as unique mappings and must fail closed without tabId
+    const before = h.onBeforeRequest({
+      url: "https://example.com",
+      tabId: 500,
+      cookieStoreId: genericStore,
+      type: "main_frame"
+    });
+    assert.deepEqual(before, { cancel: true });
+  }
+
+  // Generic stores must not trigger false non-generic collision alerts
+  assert.equal(h.telemetry.filter((e) => e.type === "cookie_store_collision").length, 0);
+});
+
+test("6. Repeated sync_routes calls never reintroduce or overwrite collided mappings", () => {
+  const h = createBackgroundHarness();
+  const payload = {
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-dup" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-dup" })
+    ]
+  };
+
+  for (let i = 0; i < 4; i++) {
+    h.sendNativeCommand(payload);
+    const before = h.onBeforeRequest({
+      url: "https://example.com/repeated",
+      tabId: -1,
+      cookieStoreId: "firefox-container-dup",
+      type: "xmlhttprequest"
+    });
+    assert.deepEqual(before, { cancel: true });
+  }
+});
+
+test("7. Closing or unbinding one session lets the remaining session claim its now-unique cookieStoreId", () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+
+  // Blocked while both sessions claim the same cookieStoreId
+  assert.deepEqual(
+    h.onBeforeRequest({
+      url: "https://example.com",
+      tabId: -1,
+      cookieStoreId: "firefox-container-shared",
+      type: "xmlhttprequest"
+    }),
+    { cancel: true }
+  );
+
+  // Close/unbind Session B -> Session A is now the sole legitimate owner
+  h.sendNativeCommand({ command: "unbind_session", sessionId: "session_b" });
+
+  const afterUnbindProxy = h.proxyOnRequest({
+    url: "https://example.com",
+    tabId: -1,
+    cookieStoreId: "firefox-container-shared",
+    type: "xmlhttprequest"
+  });
+  assert.equal(afterUnbindProxy.host, "10.0.0.11");
+  assert.equal(afterUnbindProxy.port, 8080);
+
+  // Subsequent sync_routes with Session B closed (isOpen: false) preserves Session A's unique ownership
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared", isOpen: true }),
+      makeRoute("session_b", { observedCookieStoreId: "", isOpen: false })
+    ]
+  });
+  const afterResyncProxy = h.proxyOnRequest({
+    url: "https://example.com",
+    tabId: -1,
+    cookieStoreId: "firefox-container-shared",
+    type: "xmlhttprequest"
+  });
+  assert.equal(afterResyncProxy.host, "10.0.0.11");
+});
+
+test("8. Changing one session's cookieStoreId via handshake or sync_routes rebuilds ownership and drops stale IDs", async () => {
+  const h = createBackgroundHarness();
+
+  // Start with collision on store-1
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_a", nonce: "nA1" });
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_b", nonce: "nB1" });
+  await h.sendHandshake({ sessionId: "session_a", nonce: "nA1", tabId: 1, cookieStoreId: "store-1" });
+  await h.sendHandshake({ sessionId: "session_b", nonce: "nB1", tabId: 2, cookieStoreId: "store-1" });
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "store-1" }),
+      makeRoute("session_b", { observedCookieStoreId: "store-1" })
+    ]
+  });
+
+  // store-1 is currently ambiguous
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com", tabId: -1, cookieStoreId: "store-1", type: "fetch" }),
+    { cancel: true }
+  );
+
+  // Session B retries handshake and receives distinct store-2
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_b", nonce: "nB2" });
+  const resB2 = await h.sendHandshake({
+    sessionId: "session_b",
+    nonce: "nB2",
+    tabId: 2,
+    cookieStoreId: "store-2"
+  });
+  assert.equal(resB2.ok, true);
+
+  // Now store-1 belongs uniquely to Session A and store-2 belongs uniquely to Session B
+  assert.equal(
+    h.proxyOnRequest({ url: "https://example.com", tabId: -1, cookieStoreId: "store-1", type: "fetch" }).host,
+    "10.0.0.11"
+  );
+  assert.equal(
+    h.proxyOnRequest({ url: "https://example.com", tabId: -1, cookieStoreId: "store-2", type: "fetch" }).host,
+    "10.0.0.22"
+  );
+
+  // Session A changes from store-1 to store-3 -> old store-1 must be stale and blocked fail-closed
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_a", nonce: "nA2" });
+  await h.sendHandshake({ sessionId: "session_a", nonce: "nA2", tabId: 1, cookieStoreId: "store-3" });
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com", tabId: -1, cookieStoreId: "store-1", type: "fetch" }),
+    { cancel: true }
+  );
+  assert.equal(
+    h.proxyOnRequest({ url: "https://example.com", tabId: -1, cookieStoreId: "store-3", type: "fetch" }).host,
+    "10.0.0.11"
+  );
+});
+
+test("9. Unbind and native router disconnect remove all stale tab and cookieStoreId ownership", async () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_a", nonce: "nA" });
+  await h.sendHandshake({ sessionId: "session_a", nonce: "nA", tabId: 15, cookieStoreId: "store-a" });
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [makeRoute("session_a", { observedCookieStoreId: "store-a" })]
+  });
+
+  // Sanity check: both tabId=15 and store-a route before disconnect
+  assert.equal(
+    h.proxyOnRequest({ url: "https://example.com", tabId: 15, cookieStoreId: "store-a", type: "main_frame" }).host,
+    "10.0.0.11"
+  );
+
+  // Router disconnects -> all routes, tab bindings, and cookieStoreId mappings must clear immediately
+  h.disconnectNativePort();
+
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com", tabId: 15, cookieStoreId: "store-a", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com", tabId: -1, cookieStoreId: "store-a", type: "fetch" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.proxyOnRequest({ url: "https://example.com", tabId: 15, cookieStoreId: "store-a", type: "main_frame" }),
+    { type: "http", host: "127.0.0.1", port: 1 }
+  );
+});
+
+test("10. Collision telemetry contains no credentials, usernames, URLs, or query strings", () => {
+  const h = createBackgroundHarness();
+  h.clearTelemetry();
+
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", {
+        observedCookieStoreId: "firefox-container-shared",
+        username: "aliceSecretUser",
+        password: "AliceSuperPassword!99"
+      }),
+      makeRoute("session_b", {
+        observedCookieStoreId: "firefox-container-shared",
+        username: "bobSecretUser",
+        password: "BobSuperPassword!88"
+      })
+    ]
+  });
+
+  const collisionEvents = h.telemetry.filter((e) => e.type === "cookie_store_collision");
+  assert.equal(collisionEvents.length, 1);
+
+  const serialized = JSON.stringify(collisionEvents[0]);
+  assert.equal(collisionEvents[0].url, undefined);
+  assert.ok(!serialized.includes("aliceSecretUser"));
+  assert.ok(!serialized.includes("AliceSuperPassword!99"));
+  assert.ok(!serialized.includes("bobSecretUser"));
+  assert.ok(!serialized.includes("BobSuperPassword!88"));
+  assert.ok(!serialized.includes("http://"));
+  assert.ok(!serialized.includes("https://"));
+  assert.ok(!serialized.includes("?"));
+});

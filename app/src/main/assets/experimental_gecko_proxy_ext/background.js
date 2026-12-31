@@ -1,22 +1,25 @@
 "use strict";
 
 /**
- * Ample AutoPilot — Phase 4B.1 Hardened GeckoView Proxy Router
+ * Ample AutoPilot — Phase 4B.1.2 Hardened GeckoView Proxy Router
  *
  * Security & Reliability Invariants:
  *  1. Deterministic session binding via privileged moz-extension:// handshake + single-use nonce
  *     + trusted Gecko sender.tab.id + strict cross-session conflict rejection.
- *  2. Exact request mapping only (tabId or unique non-default cookieStoreId). Never guesses
- *     Session A/B and never maps generic "firefox-default"/"firefox-private" cookieStoreIds.
+ *  2. Exact request mapping only (tabId or provably unique non-default cookieStoreId). Never
+ *     guesses Session A/B, never maps generic ("", "firefox-default", "firefox-private") stores,
+ *     and rejects any duplicate cookieStoreId for ALL colliding sessions (order-independent).
  *  3. Background / Service Worker requests (tabId < 0) without a unique session cookieStoreId
  *     are explicitly classified as background/unmapped and blocked fail-closed.
- *  4. Two-layer fail-closed: webRequest.onBeforeRequest hard-cancels unmapped/disabled/invalid
+ *  4. Authoritative lifecycle cleanup: register_handshake, unbind_session, sync_routes, and
+ *     native port disconnect deterministically clear stale bindings and rebuild ownership.
+ *  5. Two-layer fail-closed: webRequest.onBeforeRequest hard-cancels unmapped/disabled/invalid
  *     requests before socket creation; proxy.onRequest never returns { type: "direct" } when
  *     fail-closed applies (uses closed loopback 127.0.0.1:1 blackhole as defense-in-depth).
- *  5. Proxy authentication (407): verifies details.isProxy === true, exact host/port match,
+ *  6. Proxy authentication (407): verifies details.isProxy === true, exact host/port match,
  *     and bounded attempt cap; never leaks credentials to origin 401 challenges.
- *  6. Telemetry privacy: strips query strings, fragments, and URL userinfo; never emits
- *     proxy passwords, usernames, or Authorization headers.
+ *  7. Telemetry privacy: strips query strings, fragments, and URL userinfo; never emits
+ *     proxy passwords, usernames, Authorization headers, or sensitive URLs in collision events.
  */
 
 const NATIVE_APP_ID = "ample_poc_proxy_router";
@@ -30,8 +33,12 @@ const GENERIC_COOKIE_STORE_IDS = new Set([
 
 // Maps sessionId ("session_a" | "session_b") -> route config object
 const routesBySessionId = new Map();
-// Maps exact unique non-default context/cookieStoreId -> sessionId
+// Authoritative per-session observed non-generic cookieStoreId: sessionId -> cookieStoreId
+const observedCookieStoreIdBySessionId = new Map();
+// Derived: exact unique non-generic cookieStoreId -> sessionId (never populated for collisions)
 const sessionIdByUniqueCookieStoreId = new Map();
+// Derived: non-generic cookieStoreIds claimed by 2+ sessions (rejected for ALL sessions)
+const collidedCookieStoreIds = new Set();
 // Maps trusted numeric Gecko tabId -> sessionId (strictly 1-to-1)
 const sessionIdByTabId = new Map();
 // Maps sessionId -> { nonce, contextId } awaiting handshake confirmation
@@ -41,6 +48,71 @@ const authAttemptsByRequestId = new Map();
 
 let globalFailClosedForUnmapped = true;
 let nativePort = null;
+
+function normalizeCookieStoreId(raw) {
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function isGenericCookieStoreId(cookieStoreId) {
+  const normalized = normalizeCookieStoreId(cookieStoreId);
+  return !normalized || GENERIC_COOKIE_STORE_IDS.has(normalized);
+}
+
+/**
+ * Deterministically rebuilds unique cookieStoreId ownership from the authoritative
+ * `observedCookieStoreIdBySessionId` map.
+ * - Order-independent: never lets a later session overwrite an earlier session.
+ * - Generic IDs ("", "firefox-default", "firefox-private") are always excluded.
+ * - Duplicate non-generic IDs claimed by 2+ distinct sessions are rejected for ALL
+ *   colliding sessions, recorded in `collidedCookieStoreIds`, and reported via a
+ *   sanitized `cookie_store_collision` diagnostic event (zero credentials or URLs).
+ */
+function rebuildUniqueCookieStoreOwnership(triggerSource) {
+  sessionIdByUniqueCookieStoreId.clear();
+  collidedCookieStoreIds.clear();
+
+  const ownersByStoreId = new Map();
+  for (const [sessionId, rawStoreId] of observedCookieStoreIdBySessionId.entries()) {
+    const storeId = normalizeCookieStoreId(rawStoreId);
+    if (isGenericCookieStoreId(storeId)) {
+      continue;
+    }
+    let owners = ownersByStoreId.get(storeId);
+    if (!owners) {
+      owners = new Set();
+      ownersByStoreId.set(storeId, owners);
+    }
+    owners.add(sessionId);
+  }
+
+  for (const [storeId, owners] of ownersByStoreId.entries()) {
+    if (owners.size === 1) {
+      const onlySessionId = owners.values().next().value;
+      sessionIdByUniqueCookieStoreId.set(storeId, onlySessionId);
+    } else if (owners.size > 1) {
+      collidedCookieStoreIds.add(storeId);
+      const sortedSessions = Array.from(owners).sort();
+      sendTelemetry({
+        type: "cookie_store_collision",
+        sessionId: null,
+        tabId: -1,
+        cookieStoreId: storeId,
+        matchedBy: "ambiguous_cookieStoreId",
+        detail: `Duplicate cookieStoreId '${storeId}' claimed by [${sortedSessions.join(", ")}] during ${triggerSource}; mapping rejected for all colliding sessions (tabId routing preserved; unmapped fallback fail-closed)`
+      });
+    }
+  }
+}
+
+function clearAllRouterOwnershipState() {
+  routesBySessionId.clear();
+  observedCookieStoreIdBySessionId.clear();
+  sessionIdByUniqueCookieStoreId.clear();
+  collidedCookieStoreIds.clear();
+  sessionIdByTabId.clear();
+  pendingHandshakesBySessionId.clear();
+  authAttemptsByRequestId.clear();
+}
 
 function sanitizeUrlForTelemetry(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") {
@@ -89,6 +161,8 @@ function connectNativePort() {
     nativePort.onMessage.addListener(handleNativeCommand);
     nativePort.onDisconnect.addListener(() => {
       nativePort = null;
+      // Remove all stale session/tab/cookieStoreId ownership on router disconnect
+      clearAllRouterOwnershipState();
     });
 
     let handshakeUrl = "";
@@ -181,15 +255,19 @@ function handleNativeCommand(message) {
   switch (message.command) {
     case "register_handshake": {
       if (message.sessionId && message.nonce) {
-        pendingHandshakesBySessionId.set(message.sessionId, {
+        const sessionId = String(message.sessionId);
+        pendingHandshakesBySessionId.set(sessionId, {
           nonce: String(message.nonce),
           contextId: String(message.contextId || "")
         });
-        removeTabBindingsForSession(message.sessionId);
+        removeTabBindingsForSession(sessionId);
+        // Clear any stale cookieStoreId claim while a new handshake is pending
+        observedCookieStoreIdBySessionId.delete(sessionId);
+        rebuildUniqueCookieStoreOwnership("register_handshake");
         sendTelemetry({
           type: "handshake_registered",
-          sessionId: message.sessionId,
-          detail: `Awaiting deterministic handshake for ${message.sessionId}`
+          sessionId,
+          detail: `Awaiting deterministic handshake for ${sessionId}`
         });
       }
       break;
@@ -197,46 +275,44 @@ function handleNativeCommand(message) {
 
     case "sync_routes": {
       routesBySessionId.clear();
-      sessionIdByUniqueCookieStoreId.clear();
+      observedCookieStoreIdBySessionId.clear();
       if (typeof message.globalFailClosedForUnmapped === "boolean") {
         globalFailClosedForUnmapped = message.globalFailClosedForUnmapped;
       }
       const routes = Array.isArray(message.routes) ? message.routes : [];
       for (const route of routes) {
         if (!route || !route.sessionId) continue;
-        routesBySessionId.set(route.sessionId, route);
-        // Only register a cookieStoreId if it is unique & non-generic
-        if (
-          route.observedCookieStoreId &&
-          !GENERIC_COOKIE_STORE_IDS.has(route.observedCookieStoreId)
-        ) {
-          sessionIdByUniqueCookieStoreId.set(
-            route.observedCookieStoreId,
-            route.sessionId
-          );
+        const sessionId = String(route.sessionId);
+        routesBySessionId.set(sessionId, route);
+        // Only record observedCookieStoreId for open/active sessions when non-generic
+        const isSessionActive = route.isOpen !== false;
+        const normalizedStoreId = normalizeCookieStoreId(
+          route.observedCookieStoreId
+        );
+        if (isSessionActive && !isGenericCookieStoreId(normalizedStoreId)) {
+          observedCookieStoreIdBySessionId.set(sessionId, normalizedStoreId);
         }
       }
+      rebuildUniqueCookieStoreOwnership("sync_routes");
       sendTelemetry({
         type: "routes_synced",
-        detail: `Synced ${routesBySessionId.size} route(s); boundTabs=${sessionIdByTabId.size}`
+        detail: `Synced ${routesBySessionId.size} route(s); boundTabs=${sessionIdByTabId.size}; uniqueCookieStores=${sessionIdByUniqueCookieStoreId.size}; collisions=${collidedCookieStoreIds.size}`
       });
       break;
     }
 
     case "unbind_session": {
       if (message.sessionId) {
-        routesBySessionId.delete(message.sessionId);
-        pendingHandshakesBySessionId.delete(message.sessionId);
-        removeTabBindingsForSession(message.sessionId);
-        for (const [storeId, mapped] of sessionIdByUniqueCookieStoreId.entries()) {
-          if (mapped === message.sessionId) {
-            sessionIdByUniqueCookieStoreId.delete(storeId);
-          }
-        }
+        const sessionId = String(message.sessionId);
+        routesBySessionId.delete(sessionId);
+        pendingHandshakesBySessionId.delete(sessionId);
+        removeTabBindingsForSession(sessionId);
+        observedCookieStoreIdBySessionId.delete(sessionId);
+        rebuildUniqueCookieStoreOwnership("unbind_session");
         sendTelemetry({
           type: "session_unbound",
-          sessionId: message.sessionId,
-          detail: `Cleared route and tab binding for ${message.sessionId}`
+          sessionId,
+          detail: `Cleared route, tab, and cookieStoreId bindings for ${sessionId}`
         });
       }
       break;
@@ -255,14 +331,14 @@ function handleNativeCommand(message) {
 /**
  * Resolves a network request to a registered session without ever guessing.
  * Priority:
- *  1) Exact trusted tabId match (for tab-scoped requests, tabId >= 0)
- *  2) Exact unique non-default cookieStoreId match (strictly excluding generic stores)
- *  3) Otherwise unmapped (never assigns to Session A or B by default)
+ *  1) Exact trusted tabId match (for tab-scoped requests, tabId >= 0) — works even when
+ *     cookieStoreId ownership is collided/ambiguous.
+ *  2) Exact provably unique non-generic cookieStoreId match (never generic, never collided).
+ *  3) Otherwise unmapped (never assigns to Session A or B by default; fail-closed applies).
  */
 function resolveSessionForRequest(details) {
   const tabId = typeof details.tabId === "number" ? details.tabId : -1;
-  const cookieStoreId =
-    typeof details.cookieStoreId === "string" ? details.cookieStoreId : "";
+  const cookieStoreId = normalizeCookieStoreId(details.cookieStoreId);
   const requestKind = classifyRequestOrigin(details);
 
   if (tabId >= 0 && sessionIdByTabId.has(tabId)) {
@@ -278,8 +354,8 @@ function resolveSessionForRequest(details) {
   }
 
   if (
-    cookieStoreId &&
-    !GENERIC_COOKIE_STORE_IDS.has(cookieStoreId) &&
+    !isGenericCookieStoreId(cookieStoreId) &&
+    !collidedCookieStoreIds.has(cookieStoreId) &&
     sessionIdByUniqueCookieStoreId.has(cookieStoreId)
   ) {
     const sessionId = sessionIdByUniqueCookieStoreId.get(cookieStoreId);
@@ -293,10 +369,19 @@ function resolveSessionForRequest(details) {
     };
   }
 
+  const isAmbiguousStore = collidedCookieStoreIds.has(cookieStoreId);
+  const unmappedReason = isAmbiguousStore
+    ? tabId < 0
+      ? "unmapped_background_ambiguous_cookie_store"
+      : "unmapped_ambiguous_cookie_store"
+    : tabId < 0
+      ? "unmapped_background"
+      : "unmapped_tab";
+
   return {
     sessionId: null,
     route: null,
-    matchedBy: tabId < 0 ? "unmapped_background" : "unmapped_tab",
+    matchedBy: unmappedReason,
     tabId,
     cookieStoreId,
     requestKind
@@ -351,10 +436,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
     sender && sender.tab && typeof sender.tab.id === "number"
       ? sender.tab.id
       : -1;
-  const trustedCookieStoreId =
-    sender && sender.tab && typeof sender.tab.cookieStoreId === "string"
-      ? sender.tab.cookieStoreId
-      : "";
+  const trustedCookieStoreId = normalizeCookieStoreId(
+    sender && sender.tab ? sender.tab.cookieStoreId : ""
+  );
 
   const pending = pendingHandshakesBySessionId.get(sessionId);
   if (!pending || pending.nonce !== nonce) {
@@ -392,21 +476,18 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return Promise.resolve({ ok: false, reason: "tab_id_conflict" });
   }
 
-  // Commit exclusive binding and consume single-use nonce
+  // Commit exclusive tab binding and consume single-use nonce
   removeTabBindingsForSession(sessionId);
   sessionIdByTabId.set(trustedTabId, sessionId);
   pendingHandshakesBySessionId.delete(sessionId);
 
-  if (
-    trustedCookieStoreId &&
-    !GENERIC_COOKIE_STORE_IDS.has(trustedCookieStoreId)
-  ) {
-    // Only index cookieStoreId if not already owned by a different session
-    const existingStoreOwner = sessionIdByUniqueCookieStoreId.get(trustedCookieStoreId);
-    if (!existingStoreOwner || existingStoreOwner === sessionId) {
-      sessionIdByUniqueCookieStoreId.set(trustedCookieStoreId, sessionId);
-    }
+  // Update authoritative observed cookieStoreId and deterministically rebuild uniqueness
+  if (!isGenericCookieStoreId(trustedCookieStoreId)) {
+    observedCookieStoreIdBySessionId.set(sessionId, trustedCookieStoreId);
+  } else {
+    observedCookieStoreIdBySessionId.delete(sessionId);
   }
+  rebuildUniqueCookieStoreOwnership("handshake");
 
   sendTelemetry({
     type: "session_handshake_confirmed",

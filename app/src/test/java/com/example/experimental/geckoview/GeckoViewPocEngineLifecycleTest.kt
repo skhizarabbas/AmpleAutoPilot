@@ -472,4 +472,74 @@ class GeckoViewPocEngineLifecycleTest {
         assertFalse(engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B).isOpen)
         assertTrue(fake.shutdownCalled)
     }
+
+    @Test
+    fun cookieStoreCollisionTelemetryRedactsSecretsAndLifecycleClearsStaleCookieStoreOwnership() {
+        val (engine, fake, _) = createEngine()
+
+        engine.initializeRuntime()
+        connectExtensionReady(fake)
+        engine.openSession(ExperimentalSessionSlot.SESSION_A)
+        engine.openSession(ExperimentalSessionSlot.SESSION_B)
+
+        val proxyA = ExperimentalProxyConfig(
+            protocol = ExperimentalProxyProtocol.HTTP,
+            host = "10.0.0.11",
+            port = 8080,
+            username = "aliceSecretUser",
+            password = "AliceSecretPassword!1"
+        )
+        val proxyB = ExperimentalProxyConfig(
+            protocol = ExperimentalProxyProtocol.SOCKS5,
+            host = "10.0.0.22",
+            port = 1080,
+            username = "bobSecretUser",
+            password = "BobSecretPassword!2"
+        )
+        engine.assignProxy(ExperimentalSessionSlot.SESSION_A, proxyA)
+        engine.assignProxy(ExperimentalSessionSlot.SESSION_B, proxyB)
+
+        // Both sessions confirm handshake reporting the same non-generic cookieStoreId
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 11, cookieStoreId = "store-shared")
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_B, tabId = 22, cookieStoreId = "store-shared")
+
+        // Extension emits cookie_store_collision telemetry
+        fake.callbacks?.onTelemetryMessage(
+            JSONObject().apply {
+                put("type", "cookie_store_collision")
+                put("sessionId", JSONObject.NULL)
+                put("tabId", -1)
+                put("cookieStoreId", "store-shared")
+                put("matchedBy", "ambiguous_cookieStoreId")
+                put("detail", "Duplicate cookieStoreId 'store-shared' claimed by [session_a, session_b]")
+            }
+        )
+
+        val collisionEvent = engine.telemetryEvents.value.first { it.type == "cookie_store_collision" }
+        assertNull(collisionEvent.sessionId)
+        assertEquals("", collisionEvent.url)
+        assertEquals("store-shared", collisionEvent.cookieStoreId)
+        assertFalse(collisionEvent.detail.contains("AliceSecretPassword!1"))
+        assertFalse(collisionEvent.detail.contains("aliceSecretUser"))
+        assertFalse(collisionEvent.detail.contains("BobSecretPassword!2"))
+        assertFalse(collisionEvent.detail.contains("bobSecretUser"))
+
+        // Closing Session B clears Session B's observedCookieStoreId in sync_routes while Session A keeps its own
+        engine.closeSession(ExperimentalSessionSlot.SESSION_B)
+        val lastSyncAfterCloseB = fake.postedCommands.last { it.optString("command") == "sync_routes" }
+        val routesAfterClose = lastSyncAfterCloseB.getJSONArray("routes")
+        val routeA = (0 until routesAfterClose.length())
+            .map { routesAfterClose.getJSONObject(it) }
+            .first { it.getString("sessionId") == "session_a" }
+        val routeB = (0 until routesAfterClose.length())
+            .map { routesAfterClose.getJSONObject(it) }
+            .first { it.getString("sessionId") == "session_b" }
+        assertEquals("store-shared", routeA.getString("observedCookieStoreId"))
+        assertEquals("", routeB.getString("observedCookieStoreId"))
+        assertFalse(routeB.getBoolean("isOpen"))
+
+        // Router disconnect clears Session A's stale observedCookieStoreId as well
+        fake.callbacks?.onNativePortConnected(false)
+        assertEquals("", engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).observedCookieStoreId)
+    }
 }

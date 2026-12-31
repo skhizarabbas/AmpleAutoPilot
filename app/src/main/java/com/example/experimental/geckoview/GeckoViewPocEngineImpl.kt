@@ -607,6 +607,7 @@ class GeckoViewPocEngineImpl internal constructor(
                         handshakeState = ExperimentalHandshakeState.TIMED_OUT,
                         handshakeError = msg,
                         boundTabId = null,
+                        observedCookieStoreId = "",
                         lastError = msg
                     )
                 }
@@ -637,6 +638,7 @@ class GeckoViewPocEngineImpl internal constructor(
                 handshakeState = ExperimentalHandshakeState.FAILED,
                 handshakeError = sanitizedReason,
                 boundTabId = null,
+                observedCookieStoreId = "",
                 lastError = "Handshake failed — navigation blocked (fail-closed): $sanitizedReason"
             )
         }
@@ -667,6 +669,7 @@ class GeckoViewPocEngineImpl internal constructor(
                         handshakeState = ExperimentalHandshakeState.FAILED,
                         handshakeError = "Proxy router disconnected; re-handshake required.",
                         boundTabId = null,
+                        observedCookieStoreId = "",
                         lastError = "Router disconnected — new external navigation blocked (fail-closed). Note: already in-flight sockets cannot be guaranteed to abort instantaneously."
                     )
                 }
@@ -980,8 +983,16 @@ class GeckoViewPocEngineImpl internal constructor(
                 type == "proxy_fail_closed_blackhole"
 
             updateSession(slot) { current ->
+                val updatedStoreId = if (
+                    current.handshakeState == ExperimentalHandshakeState.BOUND &&
+                    cookieStoreId.isNotBlank()
+                ) {
+                    cookieStoreId
+                } else {
+                    current.observedCookieStoreId
+                }
                 current.copy(
-                    observedCookieStoreId = cookieStoreId.ifBlank { current.observedCookieStoreId },
+                    observedCookieStoreId = updatedStoreId,
                     lastMatchedBy = matchedBy.ifBlank { current.lastMatchedBy },
                     lastRoutedProxySummary = proxySummary.ifBlank { current.lastRoutedProxySummary },
                     authFailed = if (isAuthError) true else current.authFailed,
