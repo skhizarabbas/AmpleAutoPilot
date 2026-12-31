@@ -554,7 +554,7 @@ fun DeleteSessionFailureDialog(
         containerColor = MaterialTheme.colorScheme.surface,
         title = {
             Text(
-                text = "Profile Cleanup Failed",
+                text = failure.title,
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.error
             )

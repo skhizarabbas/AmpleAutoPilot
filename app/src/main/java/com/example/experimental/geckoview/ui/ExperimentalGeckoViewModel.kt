@@ -181,6 +181,12 @@ class ExperimentalGeckoViewModel(
     fun getLiveGeckoSession(slot: ExperimentalSessionSlot): GeckoSession? =
         engine.getLiveGeckoSession(slot)
 
+    fun attachViewport(slot: ExperimentalSessionSlot, view: org.mozilla.geckoview.GeckoView) =
+        engine.attachViewport(slot, view)
+
+    fun detachViewport(slot: ExperimentalSessionSlot, view: org.mozilla.geckoview.GeckoView) =
+        engine.detachViewport(slot, view)
+
     override fun onCleared() {
         verificationRunner.shutdown()
         engine.shutdown()

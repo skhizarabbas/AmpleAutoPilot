@@ -5,6 +5,7 @@ import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,11 +16,16 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebRequestError
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Deterministic timeout scheduler abstraction so handshake timeouts run on Android's main Looper
@@ -70,6 +76,8 @@ internal interface GeckoBackendBridge {
     fun clearSessionContextStorage(contextId: String): Result<Unit>
     fun closeSession(slot: ExperimentalSessionSlot)
     fun getLiveSession(slot: ExperimentalSessionSlot): GeckoSession?
+    fun attachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {}
+    fun detachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {}
     fun readMemorySnapshotMb(): Pair<Double?, Double?>
     fun shutdown()
 }
@@ -82,40 +90,80 @@ internal class RealGeckoViewBackendBridge(
     private val appContext: Context
 ) : GeckoBackendBridge {
 
-    private var runtime: GeckoRuntime? = null
-    private var builtInExtension: WebExtension? = null
-    private var routerPort: WebExtension.Port? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val liveSessions = mutableMapOf<ExperimentalSessionSlot, GeckoSession>()
+    private val attachedViews = mutableMapOf<ExperimentalSessionSlot, WeakReference<GeckoView>>()
+
+    private fun <T> runOnMainThreadSync(block: () -> T): T {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return block()
+        }
+        val resultRef = AtomicReference<Result<T>>()
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                resultRef.set(Result.success(block()))
+            } catch (t: Throwable) {
+                resultRef.set(Result.failure(t))
+            } finally {
+                latch.countDown()
+            }
+        }
+        val completed = latch.await(MAIN_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        if (!completed) {
+            throw IllegalStateException("Timed out dispatching GeckoView operation to Android main thread.")
+        }
+        return resultRef.get().getOrThrow()
+    }
 
     override fun initializeRuntime(
         callbacks: GeckoBackendBridge.Callbacks
     ): Result<GeckoBackendBridge.RuntimeInitResult> = runCatching {
-        val existing = runtime
-        if (existing != null) {
-            return@runCatching GeckoBackendBridge.RuntimeInitResult(
-                startupMs = 0L,
-                configFileWritten = configFile().exists()
+        runOnMainThreadSync {
+            activeCallbacksRef.set(callbacks)
+            val existing = processRuntime
+            if (existing != null) {
+                safeLogD("Reusing process-scoped GeckoRuntime instance.")
+                val ext = processExtension
+                if (ext != null) {
+                    val derivedUrl = deriveHandshakeUrl(ext)
+                    callbacks.onExtensionInstalled(
+                        installed = true,
+                        handshakeUrl = derivedUrl,
+                        error = null
+                    )
+                    if (processRouterPort != null) {
+                        callbacks.onNativePortConnected(true)
+                    }
+                } else {
+                    installBuiltInProxyExtension(existing)
+                }
+                return@runOnMainThreadSync GeckoBackendBridge.RuntimeInitResult(
+                    startupMs = 0L,
+                    configFileWritten = configFile().exists()
+                )
+            }
+
+            val startMs = SystemClock.elapsedRealtime()
+            val cfgFile = writeGeckoConfigFile()
+            val settings = GeckoRuntimeSettings.Builder()
+                .configFilePath(cfgFile.absolutePath)
+                .javaScriptEnabled(true)
+                .consoleOutput(true)
+                .build()
+
+            val createdRuntime = GeckoRuntime.create(appContext, settings)
+            processRuntime = createdRuntime
+            val startupMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+            safeLogD("Created process-scoped GeckoRuntime in ${startupMs}ms.")
+
+            installBuiltInProxyExtension(createdRuntime)
+
+            GeckoBackendBridge.RuntimeInitResult(
+                startupMs = startupMs,
+                configFileWritten = cfgFile.exists()
             )
         }
-
-        val startMs = SystemClock.elapsedRealtime()
-        val cfgFile = writeGeckoConfigFile()
-        val settings = GeckoRuntimeSettings.Builder()
-            .configFilePath(cfgFile.absolutePath)
-            .javaScriptEnabled(true)
-            .consoleOutput(true)
-            .build()
-
-        val createdRuntime = GeckoRuntime.create(appContext, settings)
-        runtime = createdRuntime
-        val startupMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-
-        installBuiltInProxyExtension(createdRuntime, callbacks)
-
-        GeckoBackendBridge.RuntimeInitResult(
-            startupMs = startupMs,
-            configFileWritten = cfgFile.exists()
-        )
     }
 
     private fun configFile(): File = File(appContext.filesDir, "geckoview-poc-config.yaml")
@@ -126,60 +174,63 @@ internal class RealGeckoViewBackendBridge(
         return file
     }
 
-    private fun installBuiltInProxyExtension(
-        geckoRuntime: GeckoRuntime,
-        callbacks: GeckoBackendBridge.Callbacks
-    ) {
+    private fun deriveHandshakeUrl(extension: WebExtension): String? {
+        val baseUrl = extension.metaData.baseUrl
+        return if (!baseUrl.isNullOrBlank()) {
+            if (baseUrl.endsWith("/")) "${baseUrl}handshake.html" else "$baseUrl/handshake.html"
+        } else {
+            null
+        }
+    }
+
+    private fun installBuiltInProxyExtension(geckoRuntime: GeckoRuntime) {
         geckoRuntime.webExtensionController
             .ensureBuiltIn(EXTENSION_ASSETS_URI, EXTENSION_ID)
             .accept(
                 { extension ->
                     if (extension == null) {
-                        callbacks.onExtensionInstalled(
+                        activeCallbacksRef.get()?.onExtensionInstalled(
                             installed = false,
                             handshakeUrl = null,
                             error = "ensureBuiltIn returned null WebExtension."
                         )
                         return@accept
                     }
-                    builtInExtension = extension
-                    val baseUrl = extension.metaData.baseUrl
-                    val derivedHandshakeUrl = if (!baseUrl.isNullOrBlank()) {
-                        if (baseUrl.endsWith("/")) "${baseUrl}handshake.html" else "$baseUrl/handshake.html"
-                    } else {
-                        null
-                    }
+                    processExtension = extension
+                    val derivedHandshakeUrl = deriveHandshakeUrl(extension)
 
                     extension.setMessageDelegate(
                         object : WebExtension.MessageDelegate {
                             override fun onConnect(port: WebExtension.Port) {
-                                routerPort = port
+                                processRouterPort = port
+                                safeLogD("WebExtension native router port connected.")
                                 port.setDelegate(object : WebExtension.PortDelegate {
                                     override fun onPortMessage(message: Any, port: WebExtension.Port) {
                                         val json = message as? JSONObject ?: return
-                                        callbacks.onTelemetryMessage(json)
+                                        activeCallbacksRef.get()?.onTelemetryMessage(json)
                                     }
 
                                     override fun onDisconnect(port: WebExtension.Port) {
-                                        if (routerPort === port) {
-                                            routerPort = null
+                                        if (processRouterPort === port) {
+                                            processRouterPort = null
                                         }
-                                        callbacks.onNativePortConnected(false)
+                                        safeLogW("WebExtension native router port disconnected.")
+                                        activeCallbacksRef.get()?.onNativePortConnected(false)
                                     }
                                 })
-                                callbacks.onNativePortConnected(true)
+                                activeCallbacksRef.get()?.onNativePortConnected(true)
                             }
                         },
                         NATIVE_ROUTER_APP_ID
                     )
-                    callbacks.onExtensionInstalled(
+                    activeCallbacksRef.get()?.onExtensionInstalled(
                         installed = true,
                         handshakeUrl = derivedHandshakeUrl,
                         error = null
                     )
                 },
                 { throwable ->
-                    callbacks.onExtensionInstalled(
+                    activeCallbacksRef.get()?.onExtensionInstalled(
                         installed = false,
                         handshakeUrl = null,
                         error = throwable?.message ?: "Failed to install built-in GeckoView proxy WebExtension."
@@ -192,93 +243,208 @@ internal class RealGeckoViewBackendBridge(
         slot: ExperimentalSessionSlot,
         callbacks: GeckoBackendBridge.Callbacks
     ): Result<Unit> = runCatching {
-        val rt = runtime ?: error("GeckoRuntime is not initialized. Call initializeRuntime() first.")
-        if (liveSessions.containsKey(slot)) {
-            return@runCatching
-        }
+        runOnMainThreadSync {
+            val rt = processRuntime
+                ?: error("GeckoRuntime is not initialized. Call initializeRuntime() first.")
+            val existing = liveSessions[slot]
+            if (existing != null && existing.isOpen) {
+                safeLogD("openSession(${slot.sessionId}): session already open, reusing.")
+                return@runOnMainThreadSync
+            } else if (existing != null) {
+                safeLogW("openSession(${slot.sessionId}): replacing stale closed GeckoSession.")
+                detachViewportLocked(slot)
+                liveSessions.remove(slot)
+            }
 
-        val sessionSettings = GeckoSessionSettings.Builder()
-            .contextId(slot.contextId)
-            .useTrackingProtection(false)
-            .build()
+            val sessionSettings = GeckoSessionSettings.Builder()
+                .contextId(slot.contextId)
+                .useTrackingProtection(false)
+                .build()
 
-        val session = GeckoSession(sessionSettings)
-        session.navigationDelegate = object : GeckoSession.NavigationDelegate {
-            override fun onLocationChange(
-                session: GeckoSession,
-                url: String?,
-                perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
-                hasUserGesture: Boolean
-            ) {
-                if (url != null) {
-                    callbacks.onSessionLocationChanged(slot, url)
+            val session = GeckoSession(sessionSettings)
+            session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                override fun onLocationChange(
+                    session: GeckoSession,
+                    url: String?,
+                    perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
+                    hasUserGesture: Boolean
+                ) {
+                    if (liveSessions[slot] !== session || !session.isOpen) {
+                        safeLogD("Ignored stale onLocationChange for closed/replaced ${slot.sessionId}.")
+                        return
+                    }
+                    if (url != null) {
+                        callbacks.onSessionLocationChanged(slot, url)
+                    }
+                }
+
+                override fun onLoadError(
+                    session: GeckoSession,
+                    uri: String?,
+                    error: WebRequestError
+                ): GeckoResult<String>? {
+                    if (liveSessions[slot] !== session || !session.isOpen) {
+                        safeLogD("Ignored stale onLoadError for closed/replaced ${slot.sessionId}.")
+                        return null
+                    }
+                    callbacks.onSessionLoadError(slot, uri, error.category, error.code)
+                    // Return null to let Gecko display its standard error page (never bypass SSL/proxy errors)
+                    return null
                 }
             }
 
-            override fun onLoadError(
-                session: GeckoSession,
-                uri: String?,
-                error: WebRequestError
-            ): GeckoResult<String>? {
-                callbacks.onSessionLoadError(slot, uri, error.category, error.code)
-                // Return null to let Gecko display its standard error page (never bypass SSL/proxy errors)
-                return null
+            session.progressDelegate = object : GeckoSession.ProgressDelegate {
+                override fun onPageStart(session: GeckoSession, url: String) {
+                    if (liveSessions[slot] !== session || !session.isOpen) return
+                    callbacks.onSessionPageStart(slot, url)
+                }
+
+                override fun onPageStop(session: GeckoSession, success: Boolean) {
+                    if (liveSessions[slot] !== session || !session.isOpen) return
+                    callbacks.onSessionPageStop(slot, success)
+                }
+
+                override fun onProgressChange(session: GeckoSession, progress: Int) {
+                    if (liveSessions[slot] !== session || !session.isOpen) return
+                    callbacks.onSessionProgressChanged(slot, progress)
+                }
             }
+
+            session.contentDelegate = object : GeckoSession.ContentDelegate {
+                override fun onTitleChange(session: GeckoSession, title: String?) {
+                    if (liveSessions[slot] !== session || !session.isOpen) return
+                    callbacks.onSessionTitleChanged(slot, title.orEmpty())
+                }
+            }
+
+            safeLogD("Opening GeckoSession for ${slot.sessionId} (contextId=${slot.contextId}).")
+            session.open(rt)
+            liveSessions[slot] = session
         }
-
-        session.progressDelegate = object : GeckoSession.ProgressDelegate {
-            override fun onPageStart(session: GeckoSession, url: String) {
-                callbacks.onSessionPageStart(slot, url)
-            }
-
-            override fun onPageStop(session: GeckoSession, success: Boolean) {
-                callbacks.onSessionPageStop(slot, success)
-            }
-
-            override fun onProgressChange(session: GeckoSession, progress: Int) {
-                callbacks.onSessionProgressChanged(slot, progress)
-            }
-        }
-
-        session.contentDelegate = object : GeckoSession.ContentDelegate {
-            override fun onTitleChange(session: GeckoSession, title: String?) {
-                callbacks.onSessionTitleChanged(slot, title.orEmpty())
-            }
-        }
-
-        session.open(rt)
-        liveSessions[slot] = session
     }
 
     override fun postPortCommand(command: JSONObject): Boolean {
-        val port = routerPort ?: return false
+        val port = processRouterPort ?: return false
         return runCatching {
-            port.postMessage(command)
+            runOnMainThreadSync {
+                port.postMessage(command)
+            }
             true
-        }.getOrDefault(false)
+        }.getOrElse { error ->
+            safeLogW("postPortCommand failed (${error::class.simpleName}): ${error.message}")
+            false
+        }
     }
 
     override fun loadUri(slot: ExperimentalSessionSlot, uri: String): Result<Unit> = runCatching {
-        val session = liveSessions[slot] ?: error("${slot.displayName} is not open.")
-        session.loadUri(uri)
+        runOnMainThreadSync {
+            val session = liveSessions[slot] ?: error("${slot.displayName} is not open.")
+            if (!session.isOpen) {
+                error("${slot.displayName} GeckoSession is already closed.")
+            }
+            session.loadUri(uri)
+        }
     }
 
     override fun reload(slot: ExperimentalSessionSlot) {
-        liveSessions[slot]?.reload()
+        runCatching {
+            runOnMainThreadSync {
+                val session = liveSessions[slot]
+                if (session != null && session.isOpen) {
+                    session.reload()
+                }
+            }
+        }
     }
 
     override fun stop(slot: ExperimentalSessionSlot) {
-        liveSessions[slot]?.stop()
+        runCatching {
+            runOnMainThreadSync {
+                val session = liveSessions[slot]
+                if (session != null && session.isOpen) {
+                    session.stop()
+                }
+            }
+        }
     }
 
     override fun clearSessionContextStorage(contextId: String): Result<Unit> = runCatching {
-        val rt = runtime ?: error("GeckoRuntime is not initialized.")
-        rt.storageController.clearDataForSessionContext(contextId)
+        runOnMainThreadSync {
+            val rt = processRuntime ?: error("GeckoRuntime is not initialized.")
+            safeLogD("Dispatching StorageController.clearDataForSessionContext(contextId=$contextId).")
+            rt.storageController.clearDataForSessionContext(contextId)
+        }
+    }
+
+    override fun attachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {
+        runCatching {
+            runOnMainThreadSync {
+                val previous = attachedViews[slot]?.get()
+                if (previous != null && previous !== view) {
+                    safeLogD("Releasing prior GeckoView before re-binding ${slot.sessionId}.")
+                    runCatching {
+                        if (previous.session != null) {
+                            previous.releaseSession()
+                        }
+                    }
+                }
+                attachedViews[slot] = WeakReference(view)
+            }
+        }
+    }
+
+    override fun detachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {
+        runCatching {
+            runOnMainThreadSync {
+                val current = attachedViews[slot]?.get()
+                if (current === view) {
+                    attachedViews.remove(slot)
+                }
+                if (view.session != null) {
+                    runCatching { view.releaseSession() }
+                }
+            }
+        }
+    }
+
+    private fun detachViewportLocked(slot: ExperimentalSessionSlot) {
+        val view = attachedViews.remove(slot)?.get() ?: return
+        runCatching {
+            if (view.session != null) {
+                safeLogD("Releasing attached GeckoView before closing ${slot.sessionId}.")
+                view.releaseSession()
+            }
+        }.onFailure { error ->
+            safeLogW("GeckoView.releaseSession warning for ${slot.sessionId}: ${error.message}")
+        }
     }
 
     override fun closeSession(slot: ExperimentalSessionSlot) {
-        val session = liveSessions.remove(slot) ?: return
-        runCatching { session.close() }
+        runCatching {
+            runOnMainThreadSync {
+                val session = liveSessions.remove(slot)
+                // Always detach GeckoView BEFORE closing GeckoSession to prevent native
+                // Display/mIsSessionPoisoned crashes when sessions are closed or reopened.
+                detachViewportLocked(slot)
+                if (session == null) {
+                    safeLogD("closeSession(${slot.sessionId}): no active session to close (idempotent).")
+                    return@runOnMainThreadSync
+                }
+                runCatching {
+                    session.navigationDelegate = null
+                    session.progressDelegate = null
+                    session.contentDelegate = null
+                }
+                if (session.isOpen) {
+                    safeLogD("Closing GeckoSession for ${slot.sessionId} (contextId=${slot.contextId}).")
+                    session.close()
+                } else {
+                    safeLogD("closeSession(${slot.sessionId}): GeckoSession already closed.")
+                }
+            }
+        }.onFailure { error ->
+            safeLogW("closeSession(${slot.sessionId}) error (${error::class.simpleName}): ${error.message}")
+        }
     }
 
     override fun getLiveSession(slot: ExperimentalSessionSlot): GeckoSession? = liveSessions[slot]
@@ -298,14 +464,33 @@ internal class RealGeckoViewBackendBridge(
 
     override fun shutdown() {
         liveSessions.keys.toList().forEach { closeSession(it) }
-        routerPort = null
-        builtInExtension = null
+        // Keep process-scoped GeckoRuntime / WebExtension / Port alive so re-entering the lab
+        // never attempts a forbidden second GeckoRuntime.create() in the same process.
+        activeCallbacksRef.set(null)
+    }
+
+    private fun safeLogD(message: String) {
+        runCatching { Log.d(LOG_TAG, message) }
+    }
+
+    private fun safeLogW(message: String) {
+        runCatching { Log.w(LOG_TAG, message) }
     }
 
     companion object {
+        private const val LOG_TAG = "AmpleGeckoPoC"
+        private const val MAIN_THREAD_TIMEOUT_MS = 5_000L
         const val EXTENSION_ASSETS_URI = "resource://android/assets/experimental_gecko_proxy_ext/"
         const val EXTENSION_ID = "ample-poc-proxy@ampletech.local"
         const val NATIVE_ROUTER_APP_ID = "ample_poc_proxy_router"
+
+        @Volatile
+        private var processRuntime: GeckoRuntime? = null
+        @Volatile
+        private var processExtension: WebExtension? = null
+        @Volatile
+        private var processRouterPort: WebExtension.Port? = null
+        private val activeCallbacksRef = AtomicReference<GeckoBackendBridge.Callbacks?>(null)
     }
 }
 
@@ -401,20 +586,24 @@ class GeckoViewPocEngineImpl internal constructor(
         }
 
         override fun onSessionLocationChanged(slot: ExperimentalSessionSlot, url: String) {
+            if (_sessions.value[slot]?.isOpen != true) return
             updateSession(slot) {
                 it.copy(currentUrl = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(url))
             }
         }
 
         override fun onSessionTitleChanged(slot: ExperimentalSessionSlot, title: String) {
+            if (_sessions.value[slot]?.isOpen != true) return
             updateSession(slot) { it.copy(title = title) }
         }
 
         override fun onSessionProgressChanged(slot: ExperimentalSessionSlot, progress: Int) {
+            if (_sessions.value[slot]?.isOpen != true) return
             updateSession(slot) { it.copy(progress = progress) }
         }
 
         override fun onSessionPageStart(slot: ExperimentalSessionSlot, url: String) {
+            if (_sessions.value[slot]?.isOpen != true) return
             updateSession(slot) {
                 it.copy(
                     isLoading = true,
@@ -425,6 +614,7 @@ class GeckoViewPocEngineImpl internal constructor(
         }
 
         override fun onSessionPageStop(slot: ExperimentalSessionSlot, success: Boolean) {
+            if (_sessions.value[slot]?.isOpen != true) return
             updateSession(slot) { it.copy(isLoading = false) }
             refreshMemoryMetrics()
         }
@@ -435,6 +625,7 @@ class GeckoViewPocEngineImpl internal constructor(
             category: Int,
             code: Int
         ) {
+            if (_sessions.value[slot]?.isOpen != true) return
             val safeUri = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(uri.orEmpty())
             val categoryLabel = when (category) {
                 WebRequestError.ERROR_CATEGORY_PROXY -> "PROXY_ERROR"
@@ -749,7 +940,8 @@ class GeckoViewPocEngineImpl internal constructor(
             if (openResult.isFailure) return openResult
         }
 
-        val sessionState = _sessions.value[slot]!!
+        val sessionState = _sessions.value[slot]
+            ?: return Result.failure(IllegalStateException("Unknown session slot."))
         val isExternalHttp = normalized.startsWith("http://") || normalized.startsWith("https://")
         val safeUrl = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(normalized)
 
@@ -828,6 +1020,13 @@ class GeckoViewPocEngineImpl internal constructor(
     }
 
     override fun clearSessionStorage(slot: ExperimentalSessionSlot): Result<Unit> {
+        val stateBefore = _sessions.value[slot]
+        runCatching {
+            Log.d(
+                ENGINE_LOG_TAG,
+                "clearSessionStorage(${slot.sessionId}): contextId=${slot.contextId} isOpen=${stateBefore?.isOpen} tabId=${stateBefore?.boundTabId} cookieStoreId=${stateBefore?.observedCookieStoreId.orEmpty().ifBlank { "none" }}"
+            )
+        }
         val result = backend.clearSessionContextStorage(slot.contextId)
         return result.fold(
             onSuccess = {
@@ -838,6 +1037,8 @@ class GeckoViewPocEngineImpl internal constructor(
                         timestampMillis = clockMillis(),
                         type = "storage_cleared",
                         sessionId = slot.sessionId,
+                        tabId = stateBefore?.boundTabId ?: -1,
+                        cookieStoreId = stateBefore?.observedCookieStoreId.orEmpty(),
                         detail = status
                     )
                 )
@@ -845,6 +1046,7 @@ class GeckoViewPocEngineImpl internal constructor(
             },
             onFailure = { error ->
                 val msg = sanitizeDetail(error.message ?: "Failed to clear Gecko context storage.")
+                runCatching { Log.w(ENGINE_LOG_TAG, "clearSessionStorage(${slot.sessionId}) failed: $msg") }
                 updateSession(slot) { it.copy(lastError = msg) }
                 Result.failure(error)
             }
@@ -890,6 +1092,14 @@ class GeckoViewPocEngineImpl internal constructor(
 
     override fun getLiveGeckoSession(slot: ExperimentalSessionSlot): GeckoSession? =
         backend.getLiveSession(slot)
+
+    override fun attachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {
+        backend.attachViewport(slot, view)
+    }
+
+    override fun detachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {
+        backend.detachViewport(slot, view)
+    }
 
     override fun setAuthorizedLoopbackProbePort(port: Int): Boolean {
         val sanitizedPort = if (port in 1025..65535) port else 0
@@ -1086,6 +1296,12 @@ class GeckoViewPocEngineImpl internal constructor(
                 val slot = ExperimentalSessionSlot.fromSessionId(sessionId)
                 val nonce = payload.optString("nonce", "")
                 if (slot != null) {
+                    if (_sessions.value[slot]?.isOpen != true) {
+                        runCatching {
+                            Log.d(ENGINE_LOG_TAG, "Ignored stale handshake confirmation for closed ${slot.sessionId}.")
+                        }
+                        return
+                    }
                     val expectedNonce = pendingHandshakeNonces[slot]
                     val otherSlot = ExperimentalSessionSlot.entries.first { it != slot }
                     val otherTabId = _sessions.value[otherSlot]?.boundTabId
@@ -1203,6 +1419,7 @@ class GeckoViewPocEngineImpl internal constructor(
     }
 
     companion object {
+        private const val ENGINE_LOG_TAG = "AmpleGeckoEngine"
         private const val MAX_TELEMETRY_EVENTS = 80
         private val nonceCounter = AtomicLong(0L)
     }

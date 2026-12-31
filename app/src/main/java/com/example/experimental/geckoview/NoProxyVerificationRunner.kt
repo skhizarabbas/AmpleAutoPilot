@@ -495,11 +495,13 @@ class NoProxyVerificationRunner internal constructor(
     private suspend fun runCheck5SetAndIsolate(): Boolean {
         markRunning(NoProxyCheckId.STORAGE_SET_AND_ISOLATE, "Writing & reading controlled local markers in A & B…")
 
+        logCookieStep("check5_write_a_start", ExperimentalSessionSlot.SESSION_A)
         val setA = triggerAndAwaitProbe(
             slot = ExperimentalSessionSlot.SESSION_A,
             probeId = "set_a",
             url = probeServer.buildSetUrl("set_a", ExperimentalSessionSlot.SESSION_A)
         )
+        logCookieStep("check5_write_b_start", ExperimentalSessionSlot.SESSION_B)
         val setB = triggerAndAwaitProbe(
             slot = ExperimentalSessionSlot.SESSION_B,
             probeId = "set_b",
@@ -514,11 +516,13 @@ class NoProxyVerificationRunner internal constructor(
             return false
         }
 
+        logCookieStep("check5_read_a_start", ExperimentalSessionSlot.SESSION_A)
         val readA = triggerAndAwaitProbe(
             slot = ExperimentalSessionSlot.SESSION_A,
             probeId = "read_a_1",
             url = probeServer.buildReadUrl("read_a_1", ExperimentalSessionSlot.SESSION_A)
         )
+        logCookieStep("check5_read_b_start", ExperimentalSessionSlot.SESSION_B)
         val readB = triggerAndAwaitProbe(
             slot = ExperimentalSessionSlot.SESSION_B,
             probeId = "read_b_1",
@@ -551,6 +555,7 @@ class NoProxyVerificationRunner internal constructor(
     private suspend fun runCheck6ClearSessionAPreservesB() {
         markRunning(NoProxyCheckId.STORAGE_CLEAR_A_PRESERVES_B, "Clearing Session A storage & verifying Session B…")
 
+        logCookieStep("check6_clear_a_while_b_active", ExperimentalSessionSlot.SESSION_A)
         val clearResult = engine.clearSessionStorage(ExperimentalSessionSlot.SESSION_A)
         if (clearResult.isFailure) {
             markFail(
@@ -565,11 +570,13 @@ class NoProxyVerificationRunner internal constructor(
             delay(storageClearSettleDelayMs)
         }
 
+        logCookieStep("check6_read_a_after_clear", ExperimentalSessionSlot.SESSION_A)
         val readA = triggerAndAwaitProbe(
             slot = ExperimentalSessionSlot.SESSION_A,
             probeId = "read_a_2",
             url = probeServer.buildReadUrl("read_a_2", ExperimentalSessionSlot.SESSION_A)
         )
+        logCookieStep("check6_read_b_after_clear_a", ExperimentalSessionSlot.SESSION_B)
         val readB = triggerAndAwaitProbe(
             slot = ExperimentalSessionSlot.SESSION_B,
             probeId = "read_b_2",
@@ -604,9 +611,11 @@ class NoProxyVerificationRunner internal constructor(
     private suspend fun runCheck7CloseReopenPersistence() {
         markRunning(NoProxyCheckId.STORAGE_CLOSE_REOPEN_PERSISTENCE, "Closing & reopening A & B to verify persistence…")
 
+        logCookieStep("check7_close_a_b", ExperimentalSessionSlot.SESSION_A)
         engine.closeSession(ExperimentalSessionSlot.SESSION_A)
         engine.closeSession(ExperimentalSessionSlot.SESSION_B)
 
+        logCookieStep("check7_reopen_a_b", ExperimentalSessionSlot.SESSION_A)
         val reopenedA = engine.openSession(ExperimentalSessionSlot.SESSION_A)
         val reopenedB = engine.openSession(ExperimentalSessionSlot.SESSION_B)
         if (reopenedA.isFailure || reopenedB.isFailure) {
@@ -1103,7 +1112,27 @@ class NoProxyVerificationRunner internal constructor(
         }
     }
 
+    private fun logCookieStep(step: String, slot: ExperimentalSessionSlot) {
+        val state = engine.sessions.value[slot]
+        val otherSlot = if (slot == ExperimentalSessionSlot.SESSION_A) {
+            ExperimentalSessionSlot.SESSION_B
+        } else {
+            ExperimentalSessionSlot.SESSION_A
+        }
+        val otherState = engine.sessions.value[otherSlot]
+        runCatching {
+            android.util.Log.d(
+                LOG_TAG,
+                "step=$step slot=${slot.sessionId} isOpen=${state?.isOpen} handshake=${state?.handshakeState} " +
+                    "tabId=${state?.boundTabId} cookieStoreId=${state?.observedCookieStoreId.orEmpty().ifBlank { "none" }} " +
+                    "peer=${otherSlot.sessionId}(open=${otherState?.isOpen},tabId=${otherState?.boundTabId})"
+            )
+        }
+    }
+
     companion object {
+        private const val LOG_TAG = "AmpleGeckoVerify"
+
         fun defaultDeviceLabel(): String {
             val model = Build.MODEL.orEmpty().ifBlank { "Unknown Device" }
             val release = Build.VERSION.RELEASE.orEmpty().ifBlank { "?" }

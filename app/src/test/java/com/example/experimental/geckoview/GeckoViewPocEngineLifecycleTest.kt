@@ -542,4 +542,150 @@ class GeckoViewPocEngineLifecycleTest {
         fake.callbacks?.onNativePortConnected(false)
         assertEquals("", engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).observedCookieStoreId)
     }
+
+    @Test
+    fun sameMillisecondTelemetryEventsHaveStrictlyUniqueEventIdsForComposeKeys() {
+        // Reproduces the Stage 2 crash where back-to-back assignProxy/routes_synced and cookie
+        // probe events land in the exact same millisecond with identical type/sessionId/url.
+        val fixedTimestamp = 1_760_000_000_123L
+        val fake = FakeGeckoBackendBridge()
+        val scheduler = FakeHandshakeTimeoutScheduler()
+        val engine = GeckoViewPocEngineImpl(
+            backend = fake,
+            timeoutScheduler = scheduler,
+            handshakeTimeoutMs = 5_000L,
+            clockMillis = { fixedTimestamp }
+        )
+
+        engine.initializeRuntime()
+        connectExtensionReady(fake)
+        engine.openSession(ExperimentalSessionSlot.SESSION_A)
+        engine.openSession(ExperimentalSessionSlot.SESSION_B)
+
+        // Emit identical same-millisecond routes_synced and loopback cookie probe events
+        repeat(4) {
+            fake.callbacks?.onTelemetryMessage(
+                JSONObject().apply {
+                    put("timestampMs", fixedTimestamp)
+                    put("type", "routes_synced")
+                    put("sessionId", JSONObject.NULL)
+                    put("url", "")
+                    put("detail", "Synced 2 session routes")
+                }
+            )
+            fake.callbacks?.onTelemetryMessage(
+                JSONObject().apply {
+                    put("timestampMs", fixedTimestamp)
+                    put("type", "local_loopback_probe_allowed")
+                    put("sessionId", "session_a")
+                    put("tabId", 11)
+                    put("url", "http://127.0.0.1:44444/poc_probe/set?probe=set_a&marker=secret_marker")
+                    put("detail", "Allowed local loopback storage probe")
+                }
+            )
+        }
+
+        val events = engine.telemetryEvents.value
+        val distinctIds = events.map { it.eventId }.toSet()
+        assertEquals(
+            "Every telemetry event must have a strictly unique eventId so LazyColumn keys never collide",
+            events.size,
+            distinctIds.size
+        )
+        assertTrue(events.count { it.type == "routes_synced" && it.timestampMillis == fixedTimestamp } == 4)
+        assertTrue(events.count { it.type == "local_loopback_probe_allowed" && it.timestampMillis == fixedTimestamp } == 4)
+    }
+
+    @Test
+    fun staleAsyncCallbacksAfterSessionCloseAndDuplicateCloseAreSafelyIgnored() {
+        val (engine, fake, _) = createEngine()
+
+        engine.initializeRuntime()
+        connectExtensionReady(fake)
+        engine.openSession(ExperimentalSessionSlot.SESSION_A)
+        engine.openSession(ExperimentalSessionSlot.SESSION_B)
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 101, cookieStoreId = "firefox-container-a")
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_B, tabId = 202, cookieStoreId = "firefox-container-b")
+
+        // Clear Session A storage while Session B stays active
+        assertTrue(engine.clearSessionStorage(ExperimentalSessionSlot.SESSION_A).isSuccess)
+        assertEquals(ExperimentalHandshakeState.BOUND, engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B).handshakeState)
+        assertEquals(202, engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B).boundTabId)
+
+        // Close Session A twice (duplicate cleanup must remain idempotent and never crash)
+        assertTrue(engine.closeSession(ExperimentalSessionSlot.SESSION_A).isSuccess)
+        assertTrue(engine.closeSession(ExperimentalSessionSlot.SESSION_A).isSuccess)
+
+        val stateAClosed = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        assertFalse(stateAClosed.isOpen)
+        assertEquals(ExperimentalHandshakeState.UNBOUND, stateAClosed.handshakeState)
+
+        // Simulate stale async callbacks arriving for closed Session A
+        fake.callbacks?.onSessionPageStart(ExperimentalSessionSlot.SESSION_A, "http://127.0.0.1:12345/poc_probe/read")
+        fake.callbacks?.onSessionLocationChanged(ExperimentalSessionSlot.SESSION_A, "http://127.0.0.1:12345/poc_probe/read")
+        fake.callbacks?.onSessionTitleChanged(ExperimentalSessionSlot.SESSION_A, "Stale Title")
+        fake.callbacks?.onSessionProgressChanged(ExperimentalSessionSlot.SESSION_A, 75)
+        fake.callbacks?.onSessionPageStop(ExperimentalSessionSlot.SESSION_A, true)
+        fake.callbacks?.onSessionLoadError(
+            slot = ExperimentalSessionSlot.SESSION_A,
+            uri = "http://127.0.0.1:12345/poc_probe/read",
+            category = WebRequestError.ERROR_CATEGORY_NETWORK,
+            code = WebRequestError.ERROR_NET_RESET
+        )
+        fake.callbacks?.onTelemetryMessage(
+            JSONObject().apply {
+                put("type", "session_handshake_confirmed")
+                put("sessionId", "session_a")
+                put("nonce", "stale_nonce")
+                put("tabId", 101)
+                put("cookieStoreId", "firefox-container-a")
+            }
+        )
+
+        // Session A must remain closed and unmutated; Session B must remain active and bound
+        val stateAAfterStale = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        assertFalse(stateAAfterStale.isOpen)
+        assertEquals(ExperimentalHandshakeState.UNBOUND, stateAAfterStale.handshakeState)
+        assertFalse(stateAAfterStale.isLoading)
+        assertEquals(0, stateAAfterStale.progress)
+        assertNull(stateAAfterStale.boundTabId)
+
+        val stateB = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B)
+        assertTrue(stateB.isOpen)
+        assertEquals(ExperimentalHandshakeState.BOUND, stateB.handshakeState)
+        assertEquals(202, stateB.boundTabId)
+    }
+
+    @Test
+    fun loopbackProbeServerSurvivesMalformedQueryAndAbruptSocketDisconnect() {
+        val server = LocalPocLoopbackProbeServer()
+        val port = server.start().getOrThrow()
+        try {
+            server.configureControlledMarkers("marker_a_test", "marker_b_test")
+
+            // 1. Abruptly close a client socket before sending an HTTP request line
+            java.net.Socket("127.0.0.1", port).use { /* close immediately */ }
+
+            // 2. Send a malformed percent-encoded query parameter (%ZZ) that previously threw IllegalArgumentException
+            val parsed = LocalPocLoopbackProbeServer.parseQueryParams("probe=bad%ZZ&slot=session_a")
+            assertEquals("bad%ZZ", parsed["probe"])
+            assertEquals("session_a", parsed["slot"])
+
+            // 3. Subsequent valid HTTP probe over loopback still succeeds cleanly
+            val conn = java.net.URL(server.buildSetUrl("valid_after_error", ExperimentalSessionSlot.SESSION_A))
+                .openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 2_000
+            conn.readTimeout = 2_000
+            assertEquals(200, conn.responseCode)
+            conn.disconnect()
+
+            val observation = server.getObservation("valid_after_error")
+            assertEquals(
+                LocalPocLoopbackProbeServer.MarkerClassification.MATCHED_SESSION_A,
+                observation?.cookieState
+            )
+        } finally {
+            server.stop()
+        }
+    }
 }

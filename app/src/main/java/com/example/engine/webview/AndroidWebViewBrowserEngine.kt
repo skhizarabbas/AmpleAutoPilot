@@ -83,6 +83,7 @@ class AndroidWebViewBrowserEngine(
     // LinkedHashMap in access-order acts as a deterministic LRU cache of live WebViews
     private val liveWebViews = LinkedHashMap<Long, LiveWebViewEntry>(4, 0.75f, true)
     private val savedBundles = HashMap<Long, Bundle>()
+    private val savedBundleSessionIds = HashMap<Long, Long>()
 
     // Stable per-session profile names and verified runtime storage statuses
     private val sessionProfileNames = ConcurrentHashMap<Long, String>()
@@ -516,8 +517,9 @@ class AndroidWebViewBrowserEngine(
                 )
             }
         }.getOrElse { error ->
+            val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName ?: "Unknown error"
             ProfileOperationResult.Failure(
-                reason = "Failed to clear website storage for profile $resolvedName.",
+                reason = "Failed to clear website storage for profile $resolvedName ($detail).",
                 cause = error
             )
         }
@@ -573,12 +575,30 @@ class AndroidWebViewBrowserEngine(
                 ProfileOperationResult.Success("Deleted isolated WebKit profile $resolvedName.")
             } else {
                 ProfileOperationResult.Failure(
-                    reason = "ProfileStore.deleteProfile($resolvedName) returned false."
+                    reason = "Android WebView ProfileStore refused to delete \"$resolvedName\" (deleteProfile returned false). Close and reopen the app, then delete this session before opening it."
                 )
             }
         }.getOrElse { error ->
+            runCatching {
+                android.util.Log.w(
+                    LOG_TAG,
+                    "deleteProfileData($resolvedName) failed (${error::class.simpleName}): ${error.message}"
+                )
+            }
+            val causeSummary = buildString {
+                append(error::class.simpleName ?: "Error")
+                if (!error.message.isNullOrBlank()) {
+                    append(": ")
+                    append(error.message)
+                }
+            }
+            val reason = if (error is IllegalStateException) {
+                "Android WebView still holds isolated profile \"$resolvedName\" loaded in memory from this app session ($causeSummary). Close and reopen Ample AutoPilot, then delete this session before opening it."
+            } else {
+                "Failed to delete isolated WebKit profile \"$resolvedName\" ($causeSummary)."
+            }
             ProfileOperationResult.Failure(
-                reason = "Failed to delete isolated WebKit profile $resolvedName.",
+                reason = reason,
                 cause = error
             )
         }
@@ -600,7 +620,15 @@ class AndroidWebViewBrowserEngine(
 
     private fun releaseSessionWebViewsInternal(sessionId: Long) {
         val tabIds = synchronized(liveWebViews) {
-            liveWebViews.values.filter { it.sessionId == sessionId }.map { it.tabId }
+            val liveTabIds = liveWebViews.values.filter { it.sessionId == sessionId }.map { it.tabId }
+            val evictedTabIds = savedBundleSessionIds.entries
+                .filter { it.value == sessionId }
+                .map { it.key }
+            evictedTabIds.forEach { tabId ->
+                savedBundles.remove(tabId)
+                savedBundleSessionIds.remove(tabId)
+            }
+            liveTabIds
         }
         tabIds.forEach { destroyWebViewEntry(it, dropSavedBundle = true) }
         stateStore.removeSession(sessionId)
@@ -718,14 +746,18 @@ class AndroidWebViewBrowserEngine(
             val bundle = Bundle()
             runCatching { entry.webView.saveState(bundle) }
             savedBundles[eldestKey] = bundle
+            savedBundleSessionIds[eldestKey] = entry.sessionId
             disposeWebView(entry)
         }
     }
 
     private fun destroyWebViewEntry(tabId: Long, dropSavedBundle: Boolean) {
-        val entry = synchronized(liveWebViews) { liveWebViews.remove(tabId) }
-        if (dropSavedBundle) {
-            savedBundles.remove(tabId)
+        val entry = synchronized(liveWebViews) {
+            if (dropSavedBundle) {
+                savedBundles.remove(tabId)
+                savedBundleSessionIds.remove(tabId)
+            }
+            liveWebViews.remove(tabId)
         }
         if (entry != null) {
             disposeWebView(entry)
@@ -736,6 +768,7 @@ class AndroidWebViewBrowserEngine(
         runCatching {
             entry.webView.stopLoading()
             entry.webView.onPause()
+            runCatching { entry.webView.loadUrl("about:blank") }
             (entry.webView.parent as? ViewGroup)?.removeView(entry.webView)
             entry.contextWrapper.baseContext = appContext
             entry.webView.webChromeClient = null
@@ -746,6 +779,7 @@ class AndroidWebViewBrowserEngine(
     }
 
     companion object {
+        private const val LOG_TAG = "AmpleProfileDelete"
         private const val DEFAULT_MAX_LIVE_WEBVIEWS = 3
         private const val LOW_MEMORY_MAX_LIVE_WEBVIEWS = 1
     }

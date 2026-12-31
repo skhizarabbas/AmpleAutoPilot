@@ -2,10 +2,16 @@ package com.example
 
 import android.content.Context
 import android.webkit.WebView
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.db.AmpleAutoPilotDatabase
+import com.example.data.repository.RoomActivityLogRepository
+import com.example.data.repository.RoomAutomationRepository
+import com.example.data.repository.RoomSessionRepository
 import com.example.domain.model.ActivityLog
 import com.example.domain.model.ActivitySeverity
 import com.example.domain.model.AppSettings
+import com.example.domain.model.AutomationSchedule
 import com.example.domain.model.BrowserSession
 import com.example.domain.model.ProxyProfile
 import com.example.domain.model.SessionStatus
@@ -35,6 +41,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -387,6 +394,274 @@ class Phase31CleanupReliabilityTest {
         collectJob.cancel()
     }
 
+    @Test
+    fun `delete inactive profile with saved tabs and linked schedule cascades tabs and clears schedule FK`() = runTest {
+        val db = Room.inMemoryDatabaseBuilder(context, AmpleAutoPilotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val logRepo = RoomActivityLogRepository(db.activityLogDao())
+            val sessionRepo = RoomSessionRepository(db.browserSessionDao(), db.sessionTabDao(), logRepo)
+            val automationRepo = RoomAutomationRepository(db.automationScheduleDao(), logRepo)
+
+            val sessionId = sessionRepo.createSession(
+                BrowserSession(name = "Inactive Profile", startUrl = "https://example.org")
+            )
+            sessionRepo.addTab(
+                SessionTab(sessionId = sessionId, title = "Second Tab", url = "https://example.org/two")
+            )
+            val scheduleId = automationRepo.upsertSchedule(
+                AutomationSchedule(
+                    name = "Health Check",
+                    targetSessionId = sessionId,
+                    intervalMinutes = 60,
+                    description = "Page Refresh",
+                    isEnabled = true
+                )
+            )
+            assertEquals(2, sessionRepo.getTabsForSessionOnce(sessionId).size)
+
+            // Strict bridge simulating real Chromium ProfileStore: inactive profile exists on disk,
+            // is NOT loaded into memory, so deleteProfile succeeds cleanly.
+            val bridge = StrictProfileStoreBridge(
+                existingOnDisk = mutableSetOf("ample_session_$sessionId"),
+                loadedInMemory = mutableSetOf()
+            )
+            val engine = AndroidWebViewBrowserEngine(context, profileBridge = bridge)
+            val vm = SessionsViewModel(
+                sessionRepository = sessionRepo,
+                proxyRepository = EmptyProxyRepo(),
+                settingsRepository = InMemorySettingsRepo(),
+                webBrowserEngine = engine,
+                activityLogRepository = logRepo
+            )
+            val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.uiState.collect()
+            }
+            advanceUntilIdle()
+
+            val session = sessionRepo.getSessionById(sessionId)!!
+            vm.deleteSession(session)
+            advanceUntilIdle()
+
+            assertNull("Inactive session must be removed from Room", sessionRepo.getSessionById(sessionId))
+            assertTrue("All session_tabs must cascade-delete", sessionRepo.getTabsForSessionOnce(sessionId).isEmpty())
+            val updatedSchedule = db.automationScheduleDao().observeAll().first().firstOrNull { it.id == scheduleId }
+            assertNotNull("AutomationSchedule must be preserved", updatedSchedule)
+            assertNull("AutomationSchedule.targetSessionId must be SET NULL", updatedSchedule!!.targetSessionId)
+            assertNull(vm.failedDeletion.value)
+            assertFalse("Profile must be removed from ProfileStore", "ample_session_$sessionId" in bridge.existingOnDisk)
+            collectJob.cancel()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `delete profile with active WebViews releases WebViews before ProfileStore deletion`() = runTest {
+        val db = Room.inMemoryDatabaseBuilder(context, AmpleAutoPilotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val logRepo = RoomActivityLogRepository(db.activityLogDao())
+            val sessionRepo = RoomSessionRepository(db.browserSessionDao(), db.sessionTabDao(), logRepo)
+
+            val sessionId = sessionRepo.createSession(
+                BrowserSession(name = "Active Tabs Profile", startUrl = "https://example.org")
+            )
+            val tab2Id = sessionRepo.addTab(
+                SessionTab(sessionId = sessionId, title = "Tab 2", url = "https://example.org/tab2")
+            )
+            val tabs = sessionRepo.getTabsForSessionOnce(sessionId)
+            val profileName = "ample_session_$sessionId"
+
+            var activeCountAtDeleteCall = -1
+            val bridge = StrictProfileStoreBridge(
+                existingOnDisk = mutableSetOf(profileName),
+                loadedInMemory = mutableSetOf(),
+                allowDeleteWhenLoaded = true
+            )
+            val engine = AndroidWebViewBrowserEngine(context, profileBridge = bridge)
+            bridge.onBeforeDelete = { activeCountAtDeleteCall = engine.activeWebViewCountForSession(sessionId) }
+
+            // Attach two live WebViews to the session
+            tabs.forEach { tab ->
+                engine.obtainViewportView(
+                    hostContext = context,
+                    tabId = tab.id,
+                    sessionId = sessionId,
+                    initialUrl = tab.url,
+                    initialTitle = tab.title,
+                    profileName = profileName
+                )
+            }
+            assertEquals(2, engine.activeWebViewCountForSession(sessionId))
+            assertTrue(tab2Id > 0L)
+
+            val vm = SessionsViewModel(
+                sessionRepository = sessionRepo,
+                proxyRepository = EmptyProxyRepo(),
+                settingsRepository = InMemorySettingsRepo(),
+                webBrowserEngine = engine,
+                activityLogRepository = logRepo
+            )
+            val session = sessionRepo.getSessionById(sessionId)!!
+            vm.deleteSession(session)
+            advanceUntilIdle()
+
+            assertEquals("All live WebViews must be released BEFORE ProfileStore.deleteProfile", 0, activeCountAtDeleteCall)
+            assertEquals(0, engine.activeWebViewCountForSession(sessionId))
+            assertNull("Session must be deleted from Room once cleanup succeeds", sessionRepo.getSessionById(sessionId))
+            assertTrue("Tabs must cascade-delete", sessionRepo.getTabsForSessionOnce(sessionId).isEmpty())
+            assertNull(vm.failedDeletion.value)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `delete profile loaded in WebView memory retains Room session and tabs with actionable error and succeeds on retry`() = runTest {
+        val db = Room.inMemoryDatabaseBuilder(context, AmpleAutoPilotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val logRepo = RoomActivityLogRepository(db.activityLogDao())
+            val sessionRepo = RoomSessionRepository(db.browserSessionDao(), db.sessionTabDao(), logRepo)
+
+            val sessionId = sessionRepo.createSession(
+                BrowserSession(name = "Opened Session", startUrl = "https://example.org")
+            )
+            sessionRepo.addTab(
+                SessionTab(sessionId = sessionId, title = "Secondary Tab", url = "https://example.org/2")
+            )
+            val profileName = "ample_session_$sessionId"
+
+            // Strict bridge simulating real Chromium WebView: opening the profile loads it into memory,
+            // so ProfileStore.deleteProfile throws IllegalStateException until process restart clears memory.
+            val bridge = StrictProfileStoreBridge(
+                existingOnDisk = mutableSetOf(profileName),
+                loadedInMemory = mutableSetOf(),
+                allowDeleteWhenLoaded = false
+            )
+            val engine = AndroidWebViewBrowserEngine(context, profileBridge = bridge)
+            engine.prepareSessionProfile(sessionId, profileName)
+            assertTrue(profileName in bridge.loadedInMemory)
+
+            val vm = SessionsViewModel(
+                sessionRepository = sessionRepo,
+                proxyRepository = EmptyProxyRepo(),
+                settingsRepository = InMemorySettingsRepo(),
+                webBrowserEngine = engine,
+                activityLogRepository = logRepo
+            )
+
+            // Attempt 1: Chromium throws IllegalStateException because profile is loaded in memory
+            val session = sessionRepo.getSessionById(sessionId)!!
+            vm.deleteSession(session)
+            advanceUntilIdle()
+
+            // Room session AND its tabs MUST remain intact
+            assertNotNull("Room session MUST NOT be deleted when browser cleanup fails", sessionRepo.getSessionById(sessionId))
+            assertEquals("Saved tabs MUST NOT be deleted when browser cleanup fails", 2, sessionRepo.getTabsForSessionOnce(sessionId).size)
+
+            val failure = vm.failedDeletion.value
+            assertNotNull(failure)
+            assertEquals("Profile Loaded In Memory", failure!!.title)
+            assertTrue(
+                "Error must expose real root cause (IllegalStateException), got: ${failure.reason}",
+                failure.reason.contains("IllegalStateException") && failure.reason.contains("loaded in memory", ignoreCase = true)
+            )
+            assertTrue(
+                "Error must give actionable next step (reopen app), got: ${failure.reason}",
+                failure.reason.contains("reopen", ignoreCase = true)
+            )
+
+            // Simulate app restart (profile still on disk, no longer loaded in memory) -> retry succeeds
+            bridge.loadedInMemory.clear()
+            vm.retryFailedDeletion()
+            advanceUntilIdle()
+
+            assertNull("Session should be deleted once ProfileStore cleanup succeeds", sessionRepo.getSessionById(sessionId))
+            assertTrue("Tabs should cascade-delete on retry success", sessionRepo.getTabsForSessionOnce(sessionId).isEmpty())
+            assertNull(vm.failedDeletion.value)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `database error during session deletion reports Database Deletion Failed instead of Profile Cleanup Failed`() = runTest {
+        val throwingRepo = object : InMemorySessionRepo() {
+            override suspend fun deleteSession(sessionId: Long, sessionName: String) {
+                throw IllegalStateException("SQLite database is locked")
+            }
+        }
+        val id = throwingRepo.createSession(BrowserSession(name = "Locked DB Session", startUrl = "https://example.org"))
+        val session = throwingRepo.getSessionById(id)!!
+
+        val fakeEngine = ControlledDeletionWebBrowserEngine(
+            nextDeleteResult = { ProfileOperationResult.Success("Deleted isolated WebKit profile ample_session_$id.") }
+        )
+        val vm = SessionsViewModel(
+            sessionRepository = throwingRepo,
+            proxyRepository = EmptyProxyRepo(),
+            settingsRepository = InMemorySettingsRepo(),
+            webBrowserEngine = fakeEngine
+        )
+
+        vm.deleteSession(session)
+        advanceUntilIdle()
+
+        val failure = vm.failedDeletion.value
+        assertNotNull(failure)
+        assertEquals("Database Deletion Failed", failure!!.title)
+        assertTrue(failure.reason.contains("SQLite database is locked"))
+        assertNotNull(throwingRepo.getSessionById(id))
+    }
+
+    private class StrictProfileStoreBridge(
+        val existingOnDisk: MutableSet<String>,
+        val loadedInMemory: MutableSet<String>,
+        private val allowDeleteWhenLoaded: Boolean = false
+    ) : WebKitProfileBridge {
+        var onBeforeDelete: (() -> Unit)? = null
+
+        override fun isMultiProfileSupported(): Boolean = true
+
+        override fun getOrCreateProfile(profileName: String): Boolean {
+            existingOnDisk.add(profileName)
+            loadedInMemory.add(profileName)
+            return true
+        }
+
+        override fun setWebViewProfile(webView: WebView, profileName: String): Boolean {
+            existingOnDisk.add(profileName)
+            loadedInMemory.add(profileName)
+            return true
+        }
+
+        override fun getWebViewProfileName(webView: WebView): String? = loadedInMemory.lastOrNull()
+
+        override fun clearProfileCookies(profileName: String, onComplete: (Boolean) -> Unit): Boolean {
+            onComplete(true)
+            return true
+        }
+
+        override fun clearProfileWebStorage(profileName: String): Boolean = true
+
+        override fun deleteProfile(profileName: String): Boolean {
+            onBeforeDelete?.invoke()
+            if (profileName !in existingOnDisk) return true
+            if (!allowDeleteWhenLoaded && profileName in loadedInMemory) {
+                throw IllegalStateException("Cannot delete profile $profileName because it is loaded in memory")
+            }
+            loadedInMemory.remove(profileName)
+            return existingOnDisk.remove(profileName)
+        }
+
+        override fun getAllProfileNames(): List<String> = existingOnDisk.toList()
+    }
+
     private class ConfigurableCookieBridge(
         private val supported: Boolean,
         private val cookieCallbackResult: Boolean = true,
@@ -502,7 +777,7 @@ class Phase31CleanupReliabilityTest {
         override fun activeWebViewCountForSession(sessionId: Long): Int = 0
     }
 
-    private class InMemorySessionRepo : SessionRepository {
+    private open class InMemorySessionRepo : SessionRepository {
         private val sessions = MutableStateFlow<List<BrowserSession>>(emptyList())
         private val tabs = MutableStateFlow<List<SessionTab>>(emptyList())
         private var nextId = 1L

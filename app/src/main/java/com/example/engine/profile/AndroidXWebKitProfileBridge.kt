@@ -82,19 +82,33 @@ class AndroidXWebKitProfileBridge : WebKitProfileBridge {
     }
 
     /**
-     * Deletes [profileName] from ProfileStore. Callers MUST ensure zero active WebViews
-     * are currently bound to [profileName] before invoking this method.
+     * Deletes [profileName] from ProfileStore without first loading it into memory.
+     *
+     * IMPORTANT: Never call `store.getProfile(profileName)` before `store.deleteProfile(profileName)` —
+     * AndroidX WebKit's `getProfile()` loads the AwBrowserContext into memory, which causes
+     * `ProfileStore.deleteProfile()` to throw `IllegalStateException`. Check `allProfileNames` instead.
+     * Callers MUST also ensure zero active WebViews are bound to [profileName] before invoking this method.
      */
     override fun deleteProfile(profileName: String): Boolean {
         if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
             return false
         }
         val store = ProfileStore.getInstance()
-        return if (store.getProfile(profileName) == null) {
-            true
-        } else {
-            store.deleteProfile(profileName)
+        val existingNames = store.allProfileNames
+        if (profileName !in existingNames) {
+            runCatching {
+                android.util.Log.d(
+                    LOG_TAG,
+                    "deleteProfile($profileName): profile not present in ProfileStore.allProfileNames; treating as already clean."
+                )
+            }
+            return true
         }
+        val deleted = store.deleteProfile(profileName)
+        runCatching {
+            android.util.Log.d(LOG_TAG, "deleteProfile($profileName): ProfileStore.deleteProfile returned $deleted.")
+        }
+        return deleted
     }
 
     override fun getAllProfileNames(): List<String> {
@@ -102,5 +116,9 @@ class AndroidXWebKitProfileBridge : WebKitProfileBridge {
         return runCatching {
             ProfileStore.getInstance().allProfileNames
         }.getOrDefault(emptyList())
+    }
+
+    companion object {
+        private const val LOG_TAG = "AmpleWebKitProfile"
     }
 }

@@ -201,6 +201,8 @@ fun ExperimentalGeckoPocScreen(
                                 state = stateA,
                                 form = formA,
                                 liveSession = viewModel.getLiveGeckoSession(ExperimentalSessionSlot.SESSION_A),
+                                onAttachViewport = { viewModel.attachViewport(ExperimentalSessionSlot.SESSION_A, it) },
+                                onDetachViewport = { viewModel.detachViewport(ExperimentalSessionSlot.SESSION_A, it) },
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_A, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_A) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_A) },
@@ -216,6 +218,8 @@ fun ExperimentalGeckoPocScreen(
                                 state = stateB,
                                 form = formB,
                                 liveSession = viewModel.getLiveGeckoSession(ExperimentalSessionSlot.SESSION_B),
+                                onAttachViewport = { viewModel.attachViewport(ExperimentalSessionSlot.SESSION_B, it) },
+                                onDetachViewport = { viewModel.detachViewport(ExperimentalSessionSlot.SESSION_B, it) },
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_B, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_B) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_B) },
@@ -234,6 +238,8 @@ fun ExperimentalGeckoPocScreen(
                                 state = stateA,
                                 form = formA,
                                 liveSession = viewModel.getLiveGeckoSession(ExperimentalSessionSlot.SESSION_A),
+                                onAttachViewport = { viewModel.attachViewport(ExperimentalSessionSlot.SESSION_A, it) },
+                                onDetachViewport = { viewModel.detachViewport(ExperimentalSessionSlot.SESSION_A, it) },
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_A, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_A) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_A) },
@@ -248,6 +254,8 @@ fun ExperimentalGeckoPocScreen(
                                 state = stateB,
                                 form = formB,
                                 liveSession = viewModel.getLiveGeckoSession(ExperimentalSessionSlot.SESSION_B),
+                                onAttachViewport = { viewModel.attachViewport(ExperimentalSessionSlot.SESSION_B, it) },
+                                onDetachViewport = { viewModel.detachViewport(ExperimentalSessionSlot.SESSION_B, it) },
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_B, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_B) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_B) },
@@ -301,7 +309,7 @@ fun ExperimentalGeckoPocScreen(
                 } else {
                     items(
                         items = telemetry.take(30),
-                        key = { "${it.timestampMillis}_${it.type}_${it.sessionId}_${it.url.hashCode()}" }
+                        key = { it.eventId }
                     ) { event ->
                         TelemetryEventRow(event = event)
                     }
@@ -480,6 +488,8 @@ private fun SessionLabCard(
     state: ExperimentalSessionState,
     form: SessionProxyFormState,
     liveSession: GeckoSession?,
+    onAttachViewport: (GeckoView) -> Unit,
+    onDetachViewport: (GeckoView) -> Unit,
     onUpdateForm: ((SessionProxyFormState) -> SessionProxyFormState) -> Unit,
     onApplyProxy: () -> Unit,
     onClearProxy: () -> Unit,
@@ -792,9 +802,11 @@ private fun SessionLabCard(
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
-                if (state.isOpen && liveSession != null) {
+                if (state.isOpen && liveSession != null && liveSession.isOpen) {
                     GeckoSessionViewport(
                         session = liveSession,
+                        onAttachViewport = onAttachViewport,
+                        onDetachViewport = onDetachViewport,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -818,26 +830,48 @@ private fun SessionLabCard(
 @Composable
 private fun GeckoSessionViewport(
     session: GeckoSession,
+    onAttachViewport: (GeckoView) -> Unit,
+    onDetachViewport: (GeckoView) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val holder = remember { arrayOfNulls<GeckoView>(1) }
     DisposableEffect(session) {
         onDispose {
-            holder[0]?.releaseSession()
+            val view = holder[0]
+            if (view != null && view.session === session) {
+                runCatching { view.releaseSession() }
+            }
         }
     }
     AndroidView(
         factory = { context ->
             GeckoView(context).also { view ->
                 holder[0] = view
-                view.setSession(session)
+                onAttachViewport(view)
+                if (session.isOpen) {
+                    runCatching { view.setSession(session) }
+                }
             }
         },
         update = { view ->
             holder[0] = view
+            onAttachViewport(view)
             if (view.session !== session) {
-                view.releaseSession()
-                view.setSession(session)
+                if (view.session != null) {
+                    runCatching { view.releaseSession() }
+                }
+                if (session.isOpen) {
+                    runCatching { view.setSession(session) }
+                }
+            }
+        },
+        onRelease = { view ->
+            onDetachViewport(view)
+            if (view.session != null) {
+                runCatching { view.releaseSession() }
+            }
+            if (holder[0] === view) {
+                holder[0] = null
             }
         },
         modifier = modifier

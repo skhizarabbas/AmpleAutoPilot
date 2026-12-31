@@ -114,7 +114,18 @@ internal class LocalPocLoopbackProbeServer {
             } catch (_: Exception) {
                 break
             }
-            workerExecutor?.execute { handleClient(client) }
+            workerExecutor?.execute {
+                try {
+                    handleClient(client)
+                } catch (error: Throwable) {
+                    runCatching {
+                        android.util.Log.w(
+                            LOG_TAG,
+                            "Loopback probe worker handled error (${error::class.simpleName}): ${error.message}"
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -161,14 +172,23 @@ internal class LocalPocLoopbackProbeServer {
 
     private fun handleSetRequest(socket: Socket, params: Map<String, String>) {
         val probeId = params["probe"].orEmpty()
+        val slot = params["slot"].orEmpty().filter { it.isLetterOrDigit() || it == '_' }
         val marker = params["marker"].orEmpty().filter { it.isLetterOrDigit() || it == '_' || it == '-' }
         val safeProbe = probeId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+        val classification = classifyMarker(marker)
+
+        runCatching {
+            android.util.Log.d(
+                LOG_TAG,
+                "Probe SET received: probe=$safeProbe slot=$slot markerClass=$classification (value redacted)"
+            )
+        }
 
         // Record initial set receipt; localStorage ack upgrades setAcknowledged
         if (safeProbe.isNotEmpty()) {
             observations[safeProbe] = StorageProbeObservation(
                 probeId = safeProbe,
-                cookieState = classifyMarker(marker),
+                cookieState = classification,
                 localStorageState = null,
                 setAcknowledged = false,
                 observedAtMillis = System.currentTimeMillis()
@@ -224,8 +244,16 @@ internal class LocalPocLoopbackProbeServer {
         cookieHeader: String
     ) {
         val probeId = params["probe"].orEmpty().filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+        val slot = params["slot"].orEmpty().filter { it.isLetterOrDigit() || it == '_' }
         val extractedCookieValue = extractCookieValue(cookieHeader, COOKIE_NAME)
         val cookieClass = classifyMarker(extractedCookieValue)
+
+        runCatching {
+            android.util.Log.d(
+                LOG_TAG,
+                "Probe READ received: probe=$probeId slot=$slot cookieClass=$cookieClass (value redacted)"
+            )
+        }
 
         if (probeId.isNotEmpty()) {
             observations[probeId] = StorageProbeObservation(
@@ -275,6 +303,12 @@ internal class LocalPocLoopbackProbeServer {
                 setAcknowledged = true,
                 observedAtMillis = System.currentTimeMillis()
             )
+            runCatching {
+                android.util.Log.d(
+                    LOG_TAG,
+                    "Probe ACK_READ: probe=$probeId cookieClass=${existing.cookieState} localStorageClass=$lsClass (values redacted)"
+                )
+            }
         }
         sendResponse(socket, "200 OK", "text/plain; charset=utf-8", body = "ok")
     }
@@ -311,6 +345,7 @@ internal class LocalPocLoopbackProbeServer {
     }
 
     companion object {
+        private const val LOG_TAG = "AmpleGeckoProbe"
         const val COOKIE_NAME = "ample_poc_isolation"
         const val LOCAL_STORAGE_KEY = "ample_poc_ls"
 
@@ -332,8 +367,10 @@ internal class LocalPocLoopbackProbeServer {
                 if (pair.isBlank()) return@forEach
                 val idx = pair.indexOf('=')
                 if (idx > 0) {
-                    val key = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                    val value = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                    val key = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }
+                        .getOrDefault(pair.substring(0, idx))
+                    val value = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }
+                        .getOrDefault(pair.substring(idx + 1))
                     map[key] = value
                 }
             }

@@ -85,8 +85,14 @@ data class ExperimentalProxyTelemetryEvent(
     val matchedBy: String = "",
     val url: String = "",
     val proxySummary: String = "",
-    val detail: String = ""
-)
+    val detail: String = "",
+    val eventId: Long = nextEventId()
+) {
+    companion object {
+        private val sequence = java.util.concurrent.atomic.AtomicLong(0L)
+        fun nextEventId(): Long = sequence.incrementAndGet()
+    }
+}
 
 data class ExperimentalSessionState(
     val slot: ExperimentalSessionSlot,

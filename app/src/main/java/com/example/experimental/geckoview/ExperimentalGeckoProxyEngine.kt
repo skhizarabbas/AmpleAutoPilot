@@ -2,6 +2,7 @@ package com.example.experimental.geckoview
 
 import kotlinx.coroutines.flow.StateFlow
 import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoView
 
 /**
  * Separate experimental interface for the Phase 4B/4B.1 GeckoView multi-profile proxy PoC.
@@ -26,6 +27,8 @@ interface ExperimentalGeckoProxyEngine {
     fun clearTelemetry()
     fun refreshMemoryMetrics()
     fun getLiveGeckoSession(slot: ExperimentalSessionSlot): GeckoSession?
+    fun attachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {}
+    fun detachViewport(slot: ExperimentalSessionSlot, view: GeckoView) {}
 
     // Phase 4B.2 experimental no-proxy device verification hooks (never used in production)
     fun setAuthorizedLoopbackProbePort(port: Int): Boolean

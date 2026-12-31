@@ -36,7 +36,8 @@ import kotlinx.coroutines.launch
 data class FailedSessionDeletion(
     val session: BrowserSession,
     val profileName: String,
-    val reason: String
+    val reason: String,
+    val title: String = "Profile Cleanup Failed"
 )
 
 data class SessionsScreenData(
@@ -237,29 +238,45 @@ class SessionsViewModel(
         viewModelScope.launch {
             val profileName = resolveProfileName(session)
             try {
-                val profileDeletionResult = webBrowserEngine?.deleteProfileData(
-                    sessionId = session.id,
-                    profileName = profileName,
-                    releaseActiveWebViewsFirst = true
-                )
+                val profileDeletionResult = try {
+                    webBrowserEngine?.deleteProfileData(
+                        sessionId = session.id,
+                        profileName = profileName,
+                        releaseActiveWebViewsFirst = true
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (error: Throwable) {
+                    val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName ?: "Unexpected error"
+                    ProfileOperationResult.Failure(
+                        reason = "Browser profile cleanup threw ${error::class.simpleName ?: "Error"}: $detail",
+                        cause = error
+                    )
+                }
 
                 when (profileDeletionResult) {
                     is ProfileOperationResult.BlockedActiveWebViews -> {
-                        val message = "Could not clean up profile data ($profileName) because active browser views are still open. \"${session.name}\" was retained so you can retry."
+                        val message = "Could not delete \"${session.name}\" ($profileName): ${profileDeletionResult.reason} The session was retained so you can retry."
                         activityLogRepository?.log(
                             category = "PROFILE",
-                            message = profileDeletionResult.reason,
+                            message = message,
                             severity = ActivitySeverity.WARNING
                         )
                         _failedDeletion.value = FailedSessionDeletion(
                             session = session,
                             profileName = profileName,
-                            reason = message
+                            reason = message,
+                            title = "Profile In Use"
                         )
                         _snackbarMessage.value = message
                     }
                     is ProfileOperationResult.Failure -> {
-                        val message = "Profile cleanup failed for \"$profileName\": ${profileDeletionResult.reason} Session \"${session.name}\" was retained so you can retry."
+                        val title = if (profileDeletionResult.cause is IllegalStateException) {
+                            "Profile Loaded In Memory"
+                        } else {
+                            "Profile Cleanup Failed"
+                        }
+                        val message = "${profileDeletionResult.reason} Session \"${session.name}\" was retained in the database so you can retry safely."
                         activityLogRepository?.log(
                             category = "PROFILE",
                             message = message,
@@ -268,58 +285,81 @@ class SessionsViewModel(
                         _failedDeletion.value = FailedSessionDeletion(
                             session = session,
                             profileName = profileName,
-                            reason = message
+                            reason = message,
+                            title = title
                         )
                         _snackbarMessage.value = message
                     }
                     is ProfileOperationResult.Success -> {
-                        sessionRepository.deleteSession(session.id, session.name)
-                        if (_expandedSessionId.value == session.id) {
-                            _expandedSessionId.value = null
-                        }
-                        activityLogRepository?.log(
-                            category = "PROFILE",
-                            message = profileDeletionResult.message,
-                            severity = ActivitySeverity.WARNING
+                        deleteFromDatabaseSafely(
+                            session = session,
+                            profileName = profileName,
+                            onDeleted = {
+                                activityLogRepository?.log(
+                                    category = "PROFILE",
+                                    message = profileDeletionResult.message,
+                                    severity = ActivitySeverity.WARNING
+                                )
+                                _snackbarMessage.value = "Deleted \"${session.name}\" and its isolated WebKit profile."
+                            }
                         )
-                        _snackbarMessage.value = "Deleted \"${session.name}\" and its isolated WebKit profile."
                     }
                     is ProfileOperationResult.UnsupportedFallback -> {
                         // Shared-storage fallback: session WebViews were closed without wiping shared cookies.
-                        sessionRepository.deleteSession(session.id, session.name)
-                        if (_expandedSessionId.value == session.id) {
-                            _expandedSessionId.value = null
-                        }
-                        _snackbarMessage.value = "Deleted \"${session.name}\" (shared cookies kept for other sessions)."
+                        deleteFromDatabaseSafely(
+                            session = session,
+                            profileName = profileName,
+                            onDeleted = {
+                                _snackbarMessage.value = "Deleted \"${session.name}\" (shared cookies kept for other sessions)."
+                            }
+                        )
                     }
                     null -> {
-                        sessionRepository.deleteSession(session.id, session.name)
-                        if (_expandedSessionId.value == session.id) {
-                            _expandedSessionId.value = null
-                        }
-                        _snackbarMessage.value = "Deleted \"${session.name}\"."
+                        deleteFromDatabaseSafely(
+                            session = session,
+                            profileName = profileName,
+                            onDeleted = {
+                                _snackbarMessage.value = "Deleted \"${session.name}\"."
+                            }
+                        )
                     }
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (error: Throwable) {
-                val message = "Profile cleanup failed for \"$profileName\": ${error.message ?: "Unexpected error"}. Session \"${session.name}\" was retained so you can retry."
-                runCatching {
-                    activityLogRepository?.log(
-                        category = "PROFILE",
-                        message = message,
-                        severity = ActivitySeverity.ERROR
-                    )
-                }
-                _failedDeletion.value = FailedSessionDeletion(
-                    session = session,
-                    profileName = profileName,
-                    reason = message
-                )
-                _snackbarMessage.value = message
             } finally {
                 _deletingSessionIds.update { it - session.id }
             }
+        }
+    }
+
+    private suspend fun deleteFromDatabaseSafely(
+        session: BrowserSession,
+        profileName: String,
+        onDeleted: suspend () -> Unit
+    ) {
+        try {
+            sessionRepository.deleteSession(session.id, session.name)
+            if (_expandedSessionId.value == session.id) {
+                _expandedSessionId.value = null
+            }
+            onDeleted()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (error: Throwable) {
+            val detail = error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName ?: "Unexpected database error"
+            val message = "Database error while deleting \"${session.name}\" ($detail). Session was retained so you can retry."
+            runCatching {
+                activityLogRepository?.log(
+                    category = "SESSION",
+                    message = message,
+                    severity = ActivitySeverity.ERROR
+                )
+            }
+            _failedDeletion.value = FailedSessionDeletion(
+                session = session,
+                profileName = profileName,
+                reason = message,
+                title = "Database Deletion Failed"
+            )
+            _snackbarMessage.value = message
         }
     }
 
