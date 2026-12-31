@@ -582,4 +582,68 @@ class ExperimentalProxyRoutingPolicyTest {
         assertEquals("", routes.getJSONObject(1).getString("observedCookieStoreId"))
         assertFalse(routes.getJSONObject(1).getBoolean("isOpen"))
     }
+
+    @Test
+    fun ambiguousCookieStoreFailsClosedEvenWhenGlobalFailClosedIsDisabled() {
+        val proxyA = ExperimentalProxyConfig(ExperimentalProxyProtocol.HTTP, "10.0.0.11", 8080)
+        val proxyB = ExperimentalProxyConfig(ExperimentalProxyProtocol.SOCKS5, "10.0.0.22", 1080)
+        val routes = mapOf("session_a" to proxyA, "session_b" to proxyB)
+        val tabMap = mapOf(101 to "session_a", 202 to "session_b")
+
+        val collided = ExperimentalProxyRoutingPolicy.buildUniqueCookieStoreOwnership(
+            mapOf("session_a" to "store-shared", "session_b" to "store-shared")
+        )
+
+        // Unknown tabId + collided cookieStoreId MUST fail closed even when globalFailClosedForUnmapped = false
+        val unknownTabBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 999,
+            cookieStoreId = "store-shared",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = collided.uniqueOwnerByCookieStoreId,
+            globalFailClosedForUnmapped = false,
+            collidedCookieStoreIds = collided.collidedOwnersByCookieStoreId.keys
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertNull(unknownTabBlocked.sessionId)
+        assertEquals("unmapped_ambiguous_cookie_store", unknownTabBlocked.matchedBy)
+
+        // Background tabId=-1 + collided cookieStoreId MUST also fail closed when globalFailClosedForUnmapped = false
+        val bgBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = -1,
+            cookieStoreId = "store-shared",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = collided.uniqueOwnerByCookieStoreId,
+            globalFailClosedForUnmapped = false,
+            collidedCookieStoreIds = collided.collidedOwnersByCookieStoreId.keys
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertNull(bgBlocked.sessionId)
+        assertTrue(bgBlocked.isBackgroundRequest)
+        assertEquals("unmapped_background_ambiguous_cookie_store", bgBlocked.matchedBy)
+
+        // Trusted tabId still resolves cleanly despite collision and globalFailClosedForUnmapped = false
+        val trustedA = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 101,
+            cookieStoreId = "store-shared",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = collided.uniqueOwnerByCookieStoreId,
+            globalFailClosedForUnmapped = false,
+            collidedCookieStoreIds = collided.collidedOwnersByCookieStoreId.keys
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.Proxied
+        assertEquals("session_a", trustedA.sessionId)
+
+        // Unrelated unmapped request (non-collided) still respects globalFailClosedForUnmapped = false -> Direct
+        val unrelatedDirect = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 555,
+            cookieStoreId = "firefox-default",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = collided.uniqueOwnerByCookieStoreId,
+            globalFailClosedForUnmapped = false,
+            collidedCookieStoreIds = collided.collidedOwnersByCookieStoreId.keys
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.Direct
+        assertNull(unrelatedDirect.sessionId)
+        assertEquals("unmapped_tab", unrelatedDirect.matchedBy)
+    }
 }

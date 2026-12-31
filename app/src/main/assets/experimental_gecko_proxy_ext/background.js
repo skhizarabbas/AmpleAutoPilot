@@ -330,11 +330,12 @@ function handleNativeCommand(message) {
 
 /**
  * Resolves a network request to a registered session without ever guessing.
- * Priority:
- *  1) Exact trusted tabId match (for tab-scoped requests, tabId >= 0) — works even when
- *     cookieStoreId ownership is collided/ambiguous.
- *  2) Exact provably unique non-generic cookieStoreId match (never generic, never collided).
- *  3) Otherwise unmapped (never assigns to Session A or B by default; fail-closed applies).
+ * Explicitly distinguishes four resolution kinds:
+ *  1) "trusted_tab": Exact trusted tabId match (tabId >= 0) — works even when cookieStoreId collides.
+ *  2) "unique_cookie_store": Exact provably unique non-generic cookieStoreId match.
+ *  3) "ambiguous_cookie_store": No trusted tabId AND cookieStoreId is collided — MUST fail closed
+ *     unconditionally, even if globalFailClosedForUnmapped is false.
+ *  4) "unmapped": All other unmapped requests — governed by globalFailClosedForUnmapped.
  */
 function resolveSessionForRequest(details) {
   const tabId = typeof details.tabId === "number" ? details.tabId : -1;
@@ -344,6 +345,8 @@ function resolveSessionForRequest(details) {
   if (tabId >= 0 && sessionIdByTabId.has(tabId)) {
     const sessionId = sessionIdByTabId.get(tabId);
     return {
+      resolutionKind: "trusted_tab",
+      isAmbiguousCookieStore: false,
       sessionId,
       route: routesBySessionId.get(sessionId) || null,
       matchedBy: "tabId",
@@ -360,6 +363,8 @@ function resolveSessionForRequest(details) {
   ) {
     const sessionId = sessionIdByUniqueCookieStoreId.get(cookieStoreId);
     return {
+      resolutionKind: "unique_cookie_store",
+      isAmbiguousCookieStore: false,
       sessionId,
       route: routesBySessionId.get(sessionId) || null,
       matchedBy: "cookieStoreId",
@@ -369,19 +374,28 @@ function resolveSessionForRequest(details) {
     };
   }
 
-  const isAmbiguousStore = collidedCookieStoreIds.has(cookieStoreId);
-  const unmappedReason = isAmbiguousStore
-    ? tabId < 0
-      ? "unmapped_background_ambiguous_cookie_store"
-      : "unmapped_ambiguous_cookie_store"
-    : tabId < 0
-      ? "unmapped_background"
-      : "unmapped_tab";
+  if (collidedCookieStoreIds.has(cookieStoreId)) {
+    return {
+      resolutionKind: "ambiguous_cookie_store",
+      isAmbiguousCookieStore: true,
+      sessionId: null,
+      route: null,
+      matchedBy:
+        tabId < 0
+          ? "unmapped_background_ambiguous_cookie_store"
+          : "unmapped_ambiguous_cookie_store",
+      tabId,
+      cookieStoreId,
+      requestKind
+    };
+  }
 
   return {
+    resolutionKind: "unmapped",
+    isAmbiguousCookieStore: false,
     sessionId: null,
     route: null,
-    matchedBy: unmappedReason,
+    matchedBy: tabId < 0 ? "unmapped_background" : "unmapped_tab",
     tabId,
     cookieStoreId,
     requestKind
@@ -505,7 +519,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
   });
 });
 
-// Layer 1 Fail-Closed Guard: cancel unmapped/disabled/invalid HTTP(S) requests before socket creation
+// Layer 1 Fail-Closed Guard: cancel ambiguous-store and unmapped/disabled/invalid HTTP(S) requests before socket creation
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (
@@ -515,8 +529,28 @@ browser.webRequest.onBeforeRequest.addListener(
       return {};
     }
 
-    const safeUrl = sanitizeUrlForTelemetry(details.url);
     const resolved = resolveSessionForRequest(details);
+
+    // Mandatory fail-closed for collided/ambiguous cookieStoreId regardless of globalFailClosedForUnmapped
+    if (resolved.resolutionKind === "ambiguous_cookie_store") {
+      const isBackground = resolved.tabId < 0;
+      sendTelemetry({
+        type: isBackground
+          ? "background_ambiguous_cookie_store_blocked"
+          : "ambiguous_cookie_store_blocked",
+        sessionId: null,
+        tabId: resolved.tabId,
+        cookieStoreId: resolved.cookieStoreId,
+        matchedBy: resolved.matchedBy,
+        proxySummary: "BLOCKED_AMBIGUOUS_COOKIE_STORE",
+        detail: isBackground
+          ? `Mandatory fail-closed: blocked background/Service Worker request with ambiguous collided cookieStoreId (${resolved.requestKind})`
+          : `Mandatory fail-closed: blocked request with ambiguous collided cookieStoreId (${resolved.requestKind})`
+      });
+      return { cancel: true };
+    }
+
+    const safeUrl = sanitizeUrlForTelemetry(details.url);
 
     if (!resolved.route) {
       if (globalFailClosedForUnmapped) {
@@ -578,11 +612,26 @@ browser.webRequest.onBeforeRequest.addListener(
   ["blocking"]
 );
 
-// Layer 2 Per-Session Proxy Router: assigns distinct ProxyInfo per session with zero direct fallback
+// Layer 2 Per-Session Proxy Router: assigns distinct ProxyInfo per session with mandatory fail-closed on ambiguous stores
 browser.proxy.onRequest.addListener(
   (details) => {
-    const safeUrl = sanitizeUrlForTelemetry(details.url);
     const resolved = resolveSessionForRequest(details);
+
+    // Mandatory fail-closed blackhole for collided/ambiguous cookieStoreId regardless of globalFailClosedForUnmapped
+    if (resolved.resolutionKind === "ambiguous_cookie_store") {
+      sendTelemetry({
+        type: "proxy_ambiguous_cookie_store_blackhole",
+        sessionId: null,
+        tabId: resolved.tabId,
+        cookieStoreId: resolved.cookieStoreId,
+        matchedBy: resolved.matchedBy,
+        proxySummary: "FAIL_CLOSED_BLACKHOLE_AMBIGUOUS_STORE",
+        detail: `Mandatory fail-closed: routed ${resolved.requestKind} with ambiguous collided cookieStoreId to blackhole (independent of globalFailClosedForUnmapped)`
+      });
+      return FAIL_CLOSED_BLACKHOLE;
+    }
+
+    const safeUrl = sanitizeUrlForTelemetry(details.url);
 
     if (!resolved.route) {
       if (globalFailClosedForUnmapped) {

@@ -335,7 +335,7 @@ test("4. Unknown tabId or background request with collided cookieStoreId is unma
   assert.deepEqual(beforeBg, { cancel: true });
 
   const bgEvent = h.telemetry.find(
-    (e) => e.type === "background_request_blocked_fail_closed"
+    (e) => e.type === "background_ambiguous_cookie_store_blocked"
   );
   assert.ok(bgEvent);
   assert.equal(bgEvent.sessionId, null);
@@ -568,3 +568,334 @@ test("10. Collision telemetry contains no credentials, usernames, URLs, or query
   assert.ok(!serialized.includes("https://"));
   assert.ok(!serialized.includes("?"));
 });
+
+test("11. [4B.1.3] Collision + globalFailClosedForUnmapped=false + unknown tabId still cancels and blackholes", () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+  h.clearTelemetry();
+
+  const before = h.onBeforeRequest({
+    url: "https://target.example/private?token=leak123",
+    tabId: 888,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+  const proxy = h.proxyOnRequest({
+    url: "https://target.example/private?token=leak123",
+    tabId: 888,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+
+  assert.deepEqual(before, { cancel: true });
+  assert.deepEqual(proxy, { type: "http", host: "127.0.0.1", port: 1 });
+  assert.notEqual(proxy.type, "direct");
+});
+
+test("12. [4B.1.3] Collision + globalFailClosedForUnmapped=false + background tabId=-1 still cancels and blackholes", () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+  h.clearTelemetry();
+
+  const before = h.onBeforeRequest({
+    url: "https://sw.example/worker.js?auth=secret",
+    tabId: -1,
+    cookieStoreId: "firefox-container-shared",
+    type: "script"
+  });
+  const proxy = h.proxyOnRequest({
+    url: "https://sw.example/worker.js?auth=secret",
+    tabId: -1,
+    cookieStoreId: "firefox-container-shared",
+    type: "script"
+  });
+
+  assert.deepEqual(before, { cancel: true });
+  assert.deepEqual(proxy, { type: "http", host: "127.0.0.1", port: 1 });
+  assert.notEqual(proxy.type, "direct");
+});
+
+test("13. [4B.1.3] Collision + globalFailClosedForUnmapped=false + trusted Session A tabId routes via Proxy A", async () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_a", nonce: "nA" });
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_b", nonce: "nB" });
+  await h.sendHandshake({
+    sessionId: "session_a",
+    nonce: "nA",
+    tabId: 101,
+    cookieStoreId: "firefox-container-shared"
+  });
+  await h.sendHandshake({
+    sessionId: "session_b",
+    nonce: "nB",
+    tabId: 202,
+    cookieStoreId: "firefox-container-shared"
+  });
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+
+  assert.deepEqual(
+    h.onBeforeRequest({
+      url: "https://api.ipify.org",
+      tabId: 101,
+      cookieStoreId: "firefox-container-shared",
+      type: "main_frame"
+    }),
+    {}
+  );
+  const proxyA = h.proxyOnRequest({
+    url: "https://api.ipify.org",
+    tabId: 101,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+  assert.equal(proxyA.type, "http");
+  assert.equal(proxyA.host, "10.0.0.11");
+  assert.equal(proxyA.port, 8080);
+});
+
+test("14. [4B.1.3] Collision + globalFailClosedForUnmapped=false + trusted Session B tabId routes via Proxy B", async () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_a", nonce: "nA" });
+  h.sendNativeCommand({ command: "register_handshake", sessionId: "session_b", nonce: "nB" });
+  await h.sendHandshake({
+    sessionId: "session_a",
+    nonce: "nA",
+    tabId: 101,
+    cookieStoreId: "firefox-container-shared"
+  });
+  await h.sendHandshake({
+    sessionId: "session_b",
+    nonce: "nB",
+    tabId: 202,
+    cookieStoreId: "firefox-container-shared"
+  });
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+
+  assert.deepEqual(
+    h.onBeforeRequest({
+      url: "https://api.ipify.org",
+      tabId: 202,
+      cookieStoreId: "firefox-container-shared",
+      type: "main_frame"
+    }),
+    {}
+  );
+  const proxyB = h.proxyOnRequest({
+    url: "https://api.ipify.org",
+    tabId: 202,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+  assert.equal(proxyB.type, "socks");
+  assert.equal(proxyB.host, "10.0.0.22");
+  assert.equal(proxyB.port, 1080);
+});
+
+test("15. [4B.1.3] Non-collided unique cookieStoreId continues to route correctly with globalFailClosedForUnmapped=false", () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-unique-a" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-unique-b" })
+    ]
+  });
+
+  assert.deepEqual(
+    h.onBeforeRequest({
+      url: "https://example.com/a",
+      tabId: -1,
+      cookieStoreId: "firefox-container-unique-a",
+      type: "xmlhttprequest"
+    }),
+    {}
+  );
+  assert.equal(
+    h.proxyOnRequest({
+      url: "https://example.com/a",
+      tabId: -1,
+      cookieStoreId: "firefox-container-unique-a",
+      type: "xmlhttprequest"
+    }).host,
+    "10.0.0.11"
+  );
+  assert.equal(
+    h.proxyOnRequest({
+      url: "https://example.com/b",
+      tabId: -1,
+      cookieStoreId: "firefox-container-unique-b",
+      type: "xmlhttprequest"
+    }).host,
+    "10.0.0.22"
+  );
+});
+
+test("16. [4B.1.3] Unrelated unmapped request preserves existing DIRECT behavior when globalFailClosedForUnmapped=false", () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-shared" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-shared" })
+    ]
+  });
+  h.clearTelemetry();
+
+  // Unrelated unknown tabId with generic firefox-default (not a collided store)
+  const before = h.onBeforeRequest({
+    url: "https://unrelated.example/ping",
+    tabId: 555,
+    cookieStoreId: "firefox-default",
+    type: "main_frame"
+  });
+  const proxy = h.proxyOnRequest({
+    url: "https://unrelated.example/ping",
+    tabId: 555,
+    cookieStoreId: "firefox-default",
+    type: "main_frame"
+  });
+
+  assert.deepEqual(before, {});
+  assert.deepEqual(proxy, { type: "direct" });
+
+  // Unrelated non-collided unknown cookieStoreId also follows globalFailClosedForUnmapped=false
+  const proxyOther = h.proxyOnRequest({
+    url: "https://unrelated.example/ping2",
+    tabId: 556,
+    cookieStoreId: "firefox-container-other-unmapped",
+    type: "main_frame"
+  });
+  assert.deepEqual(proxyOther, { type: "direct" });
+});
+
+test("17. [4B.1.3] Repeated sync_routes with globalFailClosedForUnmapped=false never restores DIRECT for ambiguous stores", () => {
+  const h = createBackgroundHarness();
+  const payload = {
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-dup" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-dup" })
+    ]
+  };
+
+  for (let i = 0; i < 4; i++) {
+    h.sendNativeCommand(payload);
+    assert.deepEqual(
+      h.onBeforeRequest({
+        url: "https://example.com/repeated",
+        tabId: 999,
+        cookieStoreId: "firefox-container-dup",
+        type: "main_frame"
+      }),
+      { cancel: true }
+    );
+    assert.deepEqual(
+      h.proxyOnRequest({
+        url: "https://example.com/repeated",
+        tabId: -1,
+        cookieStoreId: "firefox-container-dup",
+        type: "xmlhttprequest"
+      }),
+      { type: "http", host: "127.0.0.1", port: 1 }
+    );
+  }
+});
+
+test("18. [4B.1.3] Ambiguous-store block telemetry distinguishes collision reason without exposing URLs, credentials, or query strings", () => {
+  const h = createBackgroundHarness();
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: false,
+    routes: [
+      makeRoute("session_a", {
+        observedCookieStoreId: "firefox-container-shared",
+        username: "secretAlice",
+        password: "AlicePassword!777"
+      }),
+      makeRoute("session_b", {
+        observedCookieStoreId: "firefox-container-shared",
+        username: "secretBob",
+        password: "BobPassword!888"
+      })
+    ]
+  });
+  h.clearTelemetry();
+
+  const sensitiveUrl = "https://user:pw@secret-host.example/account?session_token=TOP_SECRET_999#frag";
+  h.onBeforeRequest({
+    url: sensitiveUrl,
+    tabId: 777,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+  h.onBeforeRequest({
+    url: sensitiveUrl,
+    tabId: -1,
+    cookieStoreId: "firefox-container-shared",
+    type: "script"
+  });
+  h.proxyOnRequest({
+    url: sensitiveUrl,
+    tabId: 777,
+    cookieStoreId: "firefox-container-shared",
+    type: "main_frame"
+  });
+
+  const tabBlockEvent = h.telemetry.find((e) => e.type === "ambiguous_cookie_store_blocked");
+  const bgBlockEvent = h.telemetry.find((e) => e.type === "background_ambiguous_cookie_store_blocked");
+  const blackholeEvent = h.telemetry.find((e) => e.type === "proxy_ambiguous_cookie_store_blackhole");
+
+  assert.ok(tabBlockEvent, "expected ambiguous_cookie_store_blocked telemetry");
+  assert.ok(bgBlockEvent, "expected background_ambiguous_cookie_store_blocked telemetry");
+  assert.ok(blackholeEvent, "expected proxy_ambiguous_cookie_store_blackhole telemetry");
+
+  assert.equal(tabBlockEvent.matchedBy, "unmapped_ambiguous_cookie_store");
+  assert.equal(bgBlockEvent.matchedBy, "unmapped_background_ambiguous_cookie_store");
+  assert.equal(blackholeEvent.proxySummary, "FAIL_CLOSED_BLACKHOLE_AMBIGUOUS_STORE");
+
+  for (const evt of [tabBlockEvent, bgBlockEvent, blackholeEvent]) {
+    assert.equal(evt.url, undefined);
+    const serialized = JSON.stringify(evt);
+    assert.ok(!serialized.includes("secret-host.example"));
+    assert.ok(!serialized.includes("TOP_SECRET_999"));
+    assert.ok(!serialized.includes("secretAlice"));
+    assert.ok(!serialized.includes("AlicePassword!777"));
+    assert.ok(!serialized.includes("secretBob"));
+    assert.ok(!serialized.includes("BobPassword!888"));
+    assert.ok(!serialized.includes("http://"));
+    assert.ok(!serialized.includes("https://"));
+    assert.ok(!serialized.includes("?"));
+  }
+});
+

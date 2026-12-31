@@ -163,14 +163,14 @@ object ExperimentalProxyRoutingPolicy {
         }
 
         if (sessionId == null) {
-            return if (globalFailClosedForUnmapped) {
+            return if (isCollidedStore || globalFailClosedForUnmapped) {
                 RouteResolution.FailClosedBlocked(
                     sessionId = null,
                     matchedBy = matchedBy,
                     isBackgroundRequest = isBackground,
                     reason = when {
                         isCollidedStore ->
-                            "Ambiguous collided cookieStoreId '$normalizedStoreId' rejected for all sessions; blocked fail-closed."
+                            "Mandatory fail-closed: ambiguous collided cookieStoreId '$normalizedStoreId' rejected for all sessions (independent of globalFailClosedForUnmapped)."
                         isBackground ->
                             "Background/Service Worker request (tabId=$tabId) has no unique session mapping; blocked fail-closed."
                         else ->
