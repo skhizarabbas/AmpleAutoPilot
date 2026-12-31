@@ -41,10 +41,27 @@ jobs:
       - name: Run Android unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Materialize debug keystore for debugConfig signing
+      - name: Provision debug keystore for debugConfig signing
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 --decode debug.keystore.base64 > debug.keystore
+          if [ -f debug.keystore ]; then
+            echo "Using existing debug.keystore."
+          elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > debug.keystore
+            echo "Decoded debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+          else
+            DEBUG_STORE_PASS="android" DEBUG_KEY_PASS="android" keytool -genkeypair \
+              -noprompt \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -storepass:env DEBUG_STORE_PASS \
+              -keypass:env DEBUG_KEY_PASS
+            echo "DEBUG_KEYSTORE_BASE64 not set; generated standard debug.keystore with keytool."
           fi
 
       - name: Assemble ARM64-only Debug APK
