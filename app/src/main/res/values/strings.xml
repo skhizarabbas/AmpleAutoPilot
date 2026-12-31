@@ -118,4 +118,12 @@
     <string name="profile_storage_manage">Profile Storage</string>
     <string name="profile_isolated_disclaimer">Isolates cookies, localStorage, IndexedDB, and web cache per session via AndroidX WebKit Multi-Profile. Does not isolate IP address, proxy routing, or browser fingerprint.</string>
     <string name="profile_shared_warning">WebKit MULTI_PROFILE is unavailable on this device. All browser sessions share cookies and website data. Clearing shared data affects every session.</string>
+
+    <!-- Phase 4B Experimental GeckoView PoC -->
+    <string name="settings_section_experimental">Experimental Labs (Phase 4B PoC)</string>
+    <string name="poc_gecko_title">GeckoView Proxy PoC Lab</string>
+    <string name="poc_gecko_subtitle">EXPERIMENTAL PHASE 4B · ISOLATED FROM PRODUCTION WEBVIEW</string>
+    <string name="poc_banner_title">Isolated Phase 4B Proof of Concept</string>
+    <string name="poc_banner_body">Tests simultaneous dual GeckoSession instances (Session A and Session B) with independent contextId storage, per-session proxy rules, HTTP/SOCKS5 auth, and fail-closed enforcement. Production WebView sessions are completely untouched.</string>
+    <string name="poc_cd_refresh_metrics">Refresh memory diagnostics</string>
 </resources>

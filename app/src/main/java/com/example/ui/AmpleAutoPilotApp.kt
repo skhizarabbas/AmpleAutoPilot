@@ -35,7 +35,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import androidx.compose.ui.platform.LocalContext
 import com.example.di.AppContainer
+import com.example.experimental.geckoview.ui.ExperimentalGeckoPocScreen
+import com.example.experimental.geckoview.ui.ExperimentalGeckoViewModel
 import com.example.ui.automation.AutomationScreen
 import com.example.ui.automation.AutomationViewModel
 import com.example.ui.browser.BrowserScreen
@@ -59,7 +62,8 @@ fun AmpleAutoPilotApp(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
-    val isInBrowserRoute = currentDestination?.hasRoute(AppRoute.Browser::class) == true
+    val isInBrowserRoute = currentDestination?.hasRoute(AppRoute.Browser::class) == true ||
+        currentDestination?.hasRoute(AppRoute.ExperimentalGeckoPoc::class) == true
     var openCreateSessionRequested by rememberSaveable { mutableStateOf(false) }
 
     val dashboardViewModel: DashboardViewModel = viewModel(
@@ -245,7 +249,12 @@ fun AmpleAutoPilotApp(
                         AutomationScreen(viewModel = automationViewModel)
                     }
                     composable<AppRoute.Settings> {
-                        SettingsScreen(viewModel = settingsViewModel)
+                        SettingsScreen(
+                            viewModel = settingsViewModel,
+                            onOpenExperimentalGeckoPoc = {
+                                navController.navigate(AppRoute.ExperimentalGeckoPoc)
+                            }
+                        )
                     }
                     composable<AppRoute.Browser> { entry ->
                         val route = entry.toRoute<AppRoute.Browser>()
@@ -263,6 +272,17 @@ fun AmpleAutoPilotApp(
                             viewModel = browserViewModel,
                             viewportHost = container.browserViewportHost,
                             onExitBrowser = { navController.popBackStack() }
+                        )
+                    }
+                    composable<AppRoute.ExperimentalGeckoPoc> {
+                        val appContext = LocalContext.current.applicationContext
+                        val pocViewModel: ExperimentalGeckoViewModel = viewModel(
+                            key = "phase4b_gecko_poc",
+                            factory = ExperimentalGeckoViewModel.provideFactory(appContext)
+                        )
+                        ExperimentalGeckoPocScreen(
+                            viewModel = pocViewModel,
+                            onNavigateBack = { navController.popBackStack() }
                         )
                     }
                 }

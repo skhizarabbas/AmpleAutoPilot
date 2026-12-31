@@ -43,6 +43,7 @@ import com.example.ui.theme.MonoCodeStyle
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    onOpenExperimentalGeckoPoc: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -254,6 +255,48 @@ fun SettingsScreen(
                                         style = MonoCodeStyle,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                }
+                            }
+                        }
+
+                        if (onOpenExperimentalGeckoPoc != null) {
+                            item {
+                                SectionHeader(title = stringResource(R.string.settings_section_experimental))
+                            }
+
+                            item {
+                                SettingsCard {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(14.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(end = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.poc_gecko_title),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "Isolated dual-session GeckoView proxy routing PoC. Does not affect production WebView sessions.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = onOpenExperimentalGeckoPoc,
+                                            modifier = Modifier.testTag("settings_open_gecko_poc_button")
+                                        ) {
+                                            Text("Open Lab")
+                                        }
+                                    }
                                 }
                             }
                         }

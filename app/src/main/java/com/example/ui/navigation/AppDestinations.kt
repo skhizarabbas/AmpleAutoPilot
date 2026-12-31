@@ -33,6 +33,9 @@ sealed interface AppRoute {
 
     @Serializable
     data class Browser(val sessionId: Long) : AppRoute
+
+    @Serializable
+    data object ExperimentalGeckoPoc : AppRoute
 }
 
 enum class TopLevelDestination(

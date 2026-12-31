@@ -107,6 +107,8 @@ dependencies {
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
   implementation(libs.androidx.webkit)
+  // Phase 4B experimental PoC only — isolated from production AndroidWebViewBrowserEngine
+  implementation(libs.mozilla.geckoview)
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.coil.compose)
   implementation(libs.kotlinx.serialization.json)

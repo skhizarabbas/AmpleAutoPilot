@@ -1,0 +1,39 @@
+{
+  "manifest_version": 2,
+  "name": "Ample AutoPilot Phase 4B Proxy PoC",
+  "version": "0.1.0",
+  "description": "Experimental built-in WebExtension for per-session GeckoView proxy routing, auth, and fail-closed telemetry.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ample-poc-proxy@ampletech.local"
+    }
+  },
+  "permissions": [
+    "proxy",
+    "webRequest",
+    "webRequestBlocking",
+    "privacy",
+    "tabs",
+    "nativeMessaging",
+    "geckoViewAddons",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "match_about_blank": true,
+      "js": [
+        "session_probe.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}
