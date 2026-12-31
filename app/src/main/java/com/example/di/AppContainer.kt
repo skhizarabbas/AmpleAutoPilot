@@ -33,6 +33,10 @@ class AppContainer(context: Context) {
         UserPreferencesDataStore(appContext)
     }
 
+    val profileAppearanceStore: com.example.ui.sessions.ProfileAppearanceStore by lazy {
+        com.example.ui.sessions.DataStoreProfileAppearanceStore(userPreferencesDataStore)
+    }
+
     val activityLogRepository: ActivityLogRepository by lazy {
         RoomActivityLogRepository(database.activityLogDao())
     }

@@ -1,12 +1,32 @@
 package com.example.ui.sessions
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -15,12 +35,17 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,15 +54,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.BrowserSession
 import com.example.domain.model.ProxyProfile
+import com.example.domain.model.ProxyProtocol
 import com.example.domain.model.SessionStatus
+import com.example.engine.profile.ProfileStorageStatus
+import com.example.ui.theme.MonoCodeStyle
 
-private val USER_AGENT_PRESETS = listOf(
+private val BROWSER_STYLE_PRESETS = listOf(
     "Android Mobile Standard",
     "Desktop Chrome Metadata",
     "Tablet Responsive Metadata",
@@ -48,9 +79,18 @@ private val USER_AGENT_PRESETS = listOf(
 @Composable
 fun SessionEditorDialog(
     initialSession: BrowserSession?,
+    initialAppearance: ProfileAppearance = ProfileAppearance.Default,
     proxies: List<ProxyProfile>,
     errorMessage: String?,
     onDismiss: () -> Unit,
+    onCreateInlineProxy: (
+        name: String,
+        host: String,
+        portText: String,
+        protocol: ProxyProtocol,
+        onCreated: (Long) -> Unit,
+        onError: (String) -> Unit
+    ) -> Unit = { _, _, _, _, _, _ -> },
     onSave: (
         editingId: Long?,
         name: String,
@@ -60,7 +100,9 @@ fun SessionEditorDialog(
         proxyProfileId: Long?,
         status: SessionStatus,
         notes: String,
-        isPinned: Boolean
+        isPinned: Boolean,
+        iconKey: String?,
+        colorKey: String?
     ) -> Unit
 ) {
     var name by rememberSaveable(initialSession?.id) {
@@ -69,11 +111,17 @@ fun SessionEditorDialog(
     var startUrl by rememberSaveable(initialSession?.id) {
         mutableStateOf(initialSession?.startUrl ?: "https://")
     }
+    var selectedIconKey by rememberSaveable(initialSession?.id) {
+        mutableStateOf(initialAppearance.iconKey)
+    }
+    var selectedColorKey by rememberSaveable(initialSession?.id) {
+        mutableStateOf(initialAppearance.colorKey)
+    }
     var profileGroup by rememberSaveable(initialSession?.id) {
         mutableStateOf(initialSession?.profileGroup ?: "Default")
     }
     var userAgentPreset by rememberSaveable(initialSession?.id) {
-        mutableStateOf(initialSession?.userAgentPreset ?: USER_AGENT_PRESETS.first())
+        mutableStateOf(initialSession?.userAgentPreset ?: BROWSER_STYLE_PRESETS.first())
     }
     var selectedProxyId by rememberSaveable(initialSession?.id) {
         mutableStateOf(initialSession?.proxyProfileId)
@@ -90,30 +138,65 @@ fun SessionEditorDialog(
 
     var uaExpanded by remember { mutableStateOf(false) }
     var proxyExpanded by remember { mutableStateOf(false) }
+    var showAdvanced by rememberSaveable(initialSession?.id) { mutableStateOf(false) }
+
+    // Optional inline proxy quick-create form
+    var showInlineProxyForm by remember { mutableStateOf(false) }
+    var newProxyName by remember { mutableStateOf("") }
+    var newProxyHost by remember { mutableStateOf("") }
+    var newProxyPort by remember { mutableStateOf("") }
+    var newProxyProtocol by remember { mutableStateOf(ProxyProtocol.HTTP) }
+    var inlineProxyError by remember { mutableStateOf<String?>(null) }
+
+    val selectedIcon = ProfileIconOption.fromKey(selectedIconKey)
+    val selectedColor = ProfileColorOption.fromKey(selectedColorKey)
 
     val selectedProxyLabel = remember(selectedProxyId, proxies) {
-        proxies.firstOrNull { it.id == selectedProxyId }?.let { "${it.name} (${it.host}:${it.port})" }
-            ?: "None (Direct / Unassigned)"
+        proxies.firstOrNull { it.id == selectedProxyId }?.let { "${it.name} (${it.protocol.label} ${it.host}:${it.port})" }
+            ?: "None (Direct connection)"
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
         title = {
-            Text(
-                text = if (initialSession == null) {
-                    stringResource(R.string.sessions_create_title)
-                } else {
-                    stringResource(R.string.sessions_edit_title)
-                },
-                style = MaterialTheme.typography.titleLarge
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                ProfileAvatar(
+                    iconOption = selectedIcon,
+                    colorOption = selectedColor,
+                    isPinned = isPinned,
+                    sizeDp = 40
+                )
+                Column {
+                    Text(
+                        text = if (initialSession == null) {
+                            stringResource(R.string.sessions_create_title)
+                        } else {
+                            stringResource(R.string.sessions_edit_title)
+                        },
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = if (initialSession == null) {
+                            "Each profile keeps its own cookies & tabs."
+                        } else {
+                            "Update settings without losing saved tabs."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .testTag("session_editor_scroll"),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (errorMessage != null) {
@@ -125,154 +208,462 @@ fun SessionEditorDialog(
                     )
                 }
 
+                // Core field 1: Profile Name
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Session Name *") },
-                    placeholder = { Text("e.g., QA Staging Workspace") },
+                    label = { Text("Profile Name *") },
+                    placeholder = { Text("e.g., Work Account or Store A") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("session_name_input")
                 )
 
+                // Core field 2: Starting Website
                 OutlinedTextField(
                     value = startUrl,
                     onValueChange = { startUrl = it },
-                    label = { Text("Start URL *") },
+                    label = { Text("Start Page URL *") },
                     placeholder = { Text("https://example.org") },
+                    supportingText = {
+                        Text(
+                            text = "Opens automatically inside this profile's browser.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("session_url_input")
                 )
 
-                OutlinedTextField(
-                    value = profileGroup,
-                    onValueChange = { profileGroup = it },
-                    label = { Text("Workspace Group") },
-                    placeholder = { Text("Default, Staging, Research") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("session_group_input")
-                )
-
-                ExposedDropdownMenuBox(
-                    expanded = uaExpanded,
-                    onExpandedChange = { uaExpanded = !uaExpanded }
-                ) {
-                    OutlinedTextField(
-                        value = userAgentPreset,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Metadata Preset (Phase 2 Ready)") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = uaExpanded) },
-                        modifier = Modifier
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                            .fillMaxWidth()
-                    )
-                    ExposedDropdownMenu(
-                        expanded = uaExpanded,
-                        onDismissRequest = { uaExpanded = false }
-                    ) {
-                        USER_AGENT_PRESETS.forEach { preset ->
-                            DropdownMenuItem(
-                                text = { Text(preset) },
-                                onClick = {
-                                    userAgentPreset = preset
-                                    uaExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-
-                ExposedDropdownMenuBox(
-                    expanded = proxyExpanded,
-                    onExpandedChange = { proxyExpanded = !proxyExpanded }
-                ) {
-                    OutlinedTextField(
-                        value = selectedProxyLabel,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Assigned Proxy Registry Profile") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = proxyExpanded) },
-                        modifier = Modifier
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                            .fillMaxWidth()
-                    )
-                    ExposedDropdownMenu(
-                        expanded = proxyExpanded,
-                        onDismissRequest = { proxyExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("None (Direct / Unassigned)") },
-                            onClick = {
-                                selectedProxyId = null
-                                proxyExpanded = false
-                            }
-                        )
-                        proxies.forEach { proxy ->
-                            DropdownMenuItem(
-                                text = { Text("${proxy.name} (${proxy.protocol.label} ${proxy.host}:${proxy.port})") },
-                                onClick = {
-                                    selectedProxyId = proxy.id
-                                    proxyExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-
+                // Optional Icon & Color Picker
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "Status",
+                        text = "Icon & Accent Color",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        SessionStatus.entries.forEach { option ->
-                            FilterChip(
-                                selected = status == option,
-                                onClick = { status = option },
-                                label = { Text(option.label) }
-                            )
+                        ProfileIconOption.entries.forEach { option ->
+                            val isSelected = option.key == selectedIconKey
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("profile_icon_${option.key}")
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .selectable(
+                                        selected = isSelected,
+                                        role = Role.RadioButton,
+                                        onClick = { selectedIconKey = option.key }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (isSelected) selectedColor.container else MaterialTheme.colorScheme.surfaceVariant
+                                        )
+                                        .border(
+                                            width = if (isSelected) 1.5.dp else 1.dp,
+                                            color = if (isSelected) selectedColor.accent else MaterialTheme.colorScheme.outlineVariant,
+                                            shape = RoundedCornerShape(10.dp)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = option.icon,
+                                        contentDescription = option.label,
+                                        tint = if (isSelected) selectedColor.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ProfileColorOption.entries.forEach { option ->
+                            val isSelected = option.key == selectedColorKey
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("profile_color_${option.key}")
+                                    .clip(CircleShape)
+                                    .selectable(
+                                        selected = isSelected,
+                                        role = Role.RadioButton,
+                                        onClick = { selectedColorKey = option.key }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(option.accent)
+                                        .border(
+                                            width = if (isSelected) 2.5.dp else 0.dp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            shape = CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = option.label,
+                                            tint = MaterialTheme.colorScheme.background,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("Notes") },
-                    placeholder = { Text("Optional operational context") },
-                    minLines = 2,
-                    maxLines = 4,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("session_notes_input")
-                )
+                // Proxy selection + optional inline add proxy
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ExposedDropdownMenuBox(
+                        expanded = proxyExpanded,
+                        onExpandedChange = { proxyExpanded = !proxyExpanded }
+                    ) {
+                        OutlinedTextField(
+                            value = selectedProxyLabel,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Proxy Connection") },
+                            supportingText = {
+                                Text(
+                                    text = "Saved with this profile for future proxy routing. Standard browsing currently uses your device network.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = proxyExpanded) },
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth()
+                        )
+                        ExposedDropdownMenu(
+                            expanded = proxyExpanded,
+                            onDismissRequest = { proxyExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("None (Direct connection)") },
+                                onClick = {
+                                    selectedProxyId = null
+                                    proxyExpanded = false
+                                }
+                            )
+                            proxies.forEach { proxy ->
+                                DropdownMenuItem(
+                                    text = { Text("${proxy.name} (${proxy.protocol.label} ${proxy.host}:${proxy.port})") },
+                                    onClick = {
+                                        selectedProxyId = proxy.id
+                                        proxyExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
 
-                Row(
+                    TextButton(
+                        onClick = {
+                            showInlineProxyForm = !showInlineProxyForm
+                            inlineProxyError = null
+                        },
+                        modifier = Modifier.testTag("toggle_inline_proxy_button")
+                    ) {
+                        Icon(
+                            imageVector = if (showInlineProxyForm) Icons.Outlined.ExpandLess else Icons.Filled.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (showInlineProxyForm) "Hide Proxy Form" else "Add New Proxy")
+                    }
+
+                    AnimatedVisibility(visible = showInlineProxyForm) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (inlineProxyError != null) {
+                                    Text(
+                                        text = inlineProxyError!!,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = newProxyName,
+                                    onValueChange = { newProxyName = it },
+                                    label = { Text("Proxy Label") },
+                                    placeholder = { Text("e.g., US Office") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("inline_proxy_name_input")
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = newProxyHost,
+                                        onValueChange = { newProxyHost = it },
+                                        label = { Text("Host / IP") },
+                                        placeholder = { Text("1.2.3.4") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(1.6f)
+                                            .testTag("inline_proxy_host_input")
+                                    )
+                                    OutlinedTextField(
+                                        value = newProxyPort,
+                                        onValueChange = { newProxyPort = it.filter(Char::isDigit) },
+                                        label = { Text("Port") },
+                                        placeholder = { Text("8080") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("inline_proxy_port_input")
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    ProxyProtocol.entries.forEach { protocol ->
+                                        FilterChip(
+                                            selected = newProxyProtocol == protocol,
+                                            onClick = { newProxyProtocol = protocol },
+                                            label = { Text(protocol.label) }
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onCreateInlineProxy(
+                                            newProxyName,
+                                            newProxyHost,
+                                            newProxyPort,
+                                            newProxyProtocol,
+                                            { createdId ->
+                                                selectedProxyId = createdId
+                                                newProxyName = ""
+                                                newProxyHost = ""
+                                                newProxyPort = ""
+                                                inlineProxyError = null
+                                                showInlineProxyForm = false
+                                            },
+                                            { message ->
+                                                inlineProxyError = message
+                                            }
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("inline_proxy_save_button")
+                                ) {
+                                    Text("Save & Assign Proxy")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Expandable Advanced Settings (collapsed by default)
+                Surface(
+                    onClick = { showAdvanced = !showAdvanced },
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .testTag("toggle_advanced_settings")
                 ) {
-                    Text(
-                        text = "Pin to top of Sessions list",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Switch(
-                        checked = isPinned,
-                        onCheckedChange = { isPinned = it }
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Advanced Settings",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showAdvanced) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (showAdvanced) "Collapse advanced settings" else "Expand advanced settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = showAdvanced) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedTextField(
+                            value = profileGroup,
+                            onValueChange = { profileGroup = it },
+                            label = { Text("Folder / Group") },
+                            placeholder = { Text("Default, Work, Research") },
+                            supportingText = {
+                                Text(
+                                    text = "Helps you organize and search similar profiles together.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("session_group_input")
+                        )
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Profile Status",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                SessionStatus.entries.forEach { option ->
+                                    FilterChip(
+                                        selected = status == option,
+                                        onClick = { status = option },
+                                        label = { Text(option.label) }
+                                    )
+                                }
+                            }
+                        }
+
+                        ExposedDropdownMenuBox(
+                            expanded = uaExpanded,
+                            onExpandedChange = { uaExpanded = !uaExpanded }
+                        ) {
+                            OutlinedTextField(
+                                value = userAgentPreset,
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("Browser Style") },
+                                supportingText = {
+                                    Text(
+                                        text = "Saves your preferred device view label for this profile.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = uaExpanded) },
+                                modifier = Modifier
+                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                    .fillMaxWidth()
+                            )
+                            ExposedDropdownMenu(
+                                expanded = uaExpanded,
+                                onDismissRequest = { uaExpanded = false }
+                            ) {
+                                BROWSER_STYLE_PRESETS.forEach { preset ->
+                                    DropdownMenuItem(
+                                        text = { Text(preset) },
+                                        onClick = {
+                                            userAgentPreset = preset
+                                            uaExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = notes,
+                            onValueChange = { notes = it },
+                            label = { Text("Notes") },
+                            placeholder = { Text("Optional reminder about this profile") },
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("session_notes_input")
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Pin to top",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Keep this profile at the top of your dashboard.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = isPinned,
+                                onCheckedChange = { isPinned = it }
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(16.dp)
+                            )
+                            Text(
+                                text = "When supported by this device, cookies and saved website data stay separate for each profile.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
             }
         },
@@ -288,7 +679,9 @@ fun SessionEditorDialog(
                         selectedProxyId,
                         status,
                         notes,
-                        isPinned
+                        isPinned,
+                        selectedIconKey,
+                        selectedColorKey
                     )
                 },
                 modifier = Modifier.testTag("session_save_button")
@@ -373,15 +766,15 @@ fun AddTabDialog(
 @Composable
 fun DeleteSessionDialog(
     session: BrowserSession,
-    storageStatus: com.example.engine.profile.ProfileStorageStatus = com.example.engine.profile.ProfileStorageStatus.SHARED_STORAGE,
+    storageStatus: ProfileStorageStatus = ProfileStorageStatus.SHARED_STORAGE,
     profileName: String = "",
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
-    val bodyText = if (storageStatus == com.example.engine.profile.ProfileStorageStatus.ISOLATED_STORAGE) {
-        "This permanently removes \"${session.name}\", all of its saved tabs, and deletes its isolated WebKit profile storage ($profileName) including cookies, localStorage, IndexedDB, and site cache."
+    val bodyText = if (storageStatus == ProfileStorageStatus.ISOLATED_STORAGE) {
+        "Delete \"${session.name}\"? This removes the profile, its saved tabs, and its separate browsing data (cookies and site storage) on this device."
     } else {
-        "This permanently removes \"${session.name}\" and all of its saved tabs from local storage. Because this device uses shared WebView storage, shared cookies used by other sessions will NOT be wiped automatically."
+        "Delete \"${session.name}\"? This removes the profile and its saved tabs. Shared cookies used by other profiles on this device will stay safe."
     }
 
     AlertDialog(
@@ -424,13 +817,13 @@ fun DeleteSessionDialog(
 fun SessionProfileStorageDialog(
     session: BrowserSession,
     profileName: String,
-    storageStatus: com.example.engine.profile.ProfileStorageStatus,
+    storageStatus: ProfileStorageStatus,
     onClearProfileCookies: () -> Unit,
     onClearProfileWebStorage: () -> Unit,
     onClearSharedData: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val isIsolated = storageStatus == com.example.engine.profile.ProfileStorageStatus.ISOLATED_STORAGE
+    val isIsolated = storageStatus == ProfileStorageStatus.ISOLATED_STORAGE
     var confirmSharedWipe by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -438,7 +831,7 @@ fun SessionProfileStorageDialog(
         containerColor = MaterialTheme.colorScheme.surface,
         title = {
             Text(
-                text = "Profile Storage · ${session.name}",
+                text = "Storage & Cookies · ${session.name}",
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -446,16 +839,16 @@ fun SessionProfileStorageDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = "Storage Mode: ${storageStatus.label}",
-                    style = com.example.ui.theme.MonoCodeStyle,
+                    style = MonoCodeStyle,
                     color = when (storageStatus) {
-                        com.example.engine.profile.ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondary
-                        com.example.engine.profile.ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiary
-                        com.example.engine.profile.ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
+                        ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondary
+                        ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiary
+                        ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
                     }
                 )
                 Text(
-                    text = "WebKit Profile: $profileName",
-                    style = com.example.ui.theme.MonoCodeStyle,
+                    text = "Profile ID: $profileName",
+                    style = MonoCodeStyle,
                     color = MaterialTheme.colorScheme.primary
                 )
 
@@ -512,7 +905,7 @@ fun SessionProfileStorageDialog(
                         }
                     } else {
                         Text(
-                            text = "Confirm: this wipes cookies and site storage for ALL browser sessions on this device.",
+                            text = "Confirm: this wipes cookies and site storage for ALL browser profiles on this device.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -567,8 +960,8 @@ fun DeleteSessionFailureDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "Retained Session: ${failure.session.name} (${failure.profileName})",
-                    style = com.example.ui.theme.MonoCodeStyle,
+                    text = "Kept Profile: ${failure.session.name}",
+                    style = MonoCodeStyle,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
@@ -590,7 +983,7 @@ fun DeleteSessionFailureDialog(
                 onClick = onDismiss,
                 modifier = Modifier.testTag("dismiss_delete_failure_button")
             ) {
-                Text("Keep Session")
+                Text("Keep Profile")
             }
         }
     )

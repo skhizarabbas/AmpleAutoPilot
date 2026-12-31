@@ -33,7 +33,10 @@ class UserPreferencesDataStore(private val dataStore: DataStore<Preferences>) {
         val LOG_RETENTION_DAYS = intPreferencesKey("activity_log_retention_days")
         val AUTO_MAINTENANCE_ENABLED = booleanPreferencesKey("auto_maintenance_enabled")
         val LAST_MAINTENANCE_RUN = longPreferencesKey("last_maintenance_run_millis")
+        val PROFILE_APPEARANCES_JSON = stringPreferencesKey("profile_appearances_json")
     }
+
+    private val appearanceJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
 
     val preferencesFlow: Flow<AppSettings> = dataStore.data
         .catch { exception ->
@@ -52,7 +55,50 @@ class UserPreferencesDataStore(private val dataStore: DataStore<Preferences>) {
             )
         }
 
+    val profileAppearancesFlow: Flow<Map<Long, com.example.ui.sessions.ProfileAppearance>> = dataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { prefs -> decodeAppearances(prefs[Keys.PROFILE_APPEARANCES_JSON]) }
+
     suspend fun getSnapshot(): AppSettings = preferencesFlow.first()
+
+    suspend fun getProfileAppearance(sessionId: Long): com.example.ui.sessions.ProfileAppearance? {
+        return profileAppearancesFlow.first()[sessionId]
+    }
+
+    suspend fun setProfileAppearance(
+        sessionId: Long,
+        appearance: com.example.ui.sessions.ProfileAppearance
+    ) {
+        dataStore.edit { prefs ->
+            val current = decodeAppearances(prefs[Keys.PROFILE_APPEARANCES_JSON]).toMutableMap()
+            current[sessionId] = appearance
+            prefs[Keys.PROFILE_APPEARANCES_JSON] = encodeAppearances(current)
+        }
+    }
+
+    suspend fun removeProfileAppearance(sessionId: Long) {
+        dataStore.edit { prefs ->
+            val current = decodeAppearances(prefs[Keys.PROFILE_APPEARANCES_JSON]).toMutableMap()
+            if (current.remove(sessionId) != null) {
+                prefs[Keys.PROFILE_APPEARANCES_JSON] = encodeAppearances(current)
+            }
+        }
+    }
+
+    private fun decodeAppearances(raw: String?): Map<Long, com.example.ui.sessions.ProfileAppearance> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val stringMap = appearanceJson.decodeFromString<Map<String, com.example.ui.sessions.ProfileAppearance>>(raw)
+            stringMap.mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeAppearances(map: Map<Long, com.example.ui.sessions.ProfileAppearance>): String {
+        val stringMap = map.mapKeys { (k, _) -> k.toString() }
+        return appearanceJson.encodeToString(stringMap)
+    }
 
     suspend fun setDefaultStartupTab(tabKey: String) {
         dataStore.edit { it[Keys.DEFAULT_STARTUP_TAB] = tabKey }

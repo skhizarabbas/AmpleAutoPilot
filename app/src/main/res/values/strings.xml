@@ -6,7 +6,7 @@
 
     <!-- Navigation -->
     <string name="nav_dashboard">Dashboard</string>
-    <string name="nav_sessions">Sessions</string>
+    <string name="nav_sessions">Profiles</string>
     <string name="nav_proxies">Proxies</string>
     <string name="nav_automation">Automation</string>
     <string name="nav_settings">Settings</string>
@@ -14,7 +14,7 @@
     <!-- Dashboard -->
     <string name="dashboard_title">Ample AutoPilot</string>
     <string name="dashboard_subtitle">Offline-First Session &amp; Automation Console</string>
-    <string name="dashboard_kpi_sessions">Sessions</string>
+    <string name="dashboard_kpi_sessions">Profiles</string>
     <string name="dashboard_kpi_active">Active</string>
     <string name="dashboard_kpi_tabs">Saved Tabs</string>
     <string name="dashboard_kpi_proxies">Proxies</string>
@@ -23,29 +23,31 @@
     <string name="dashboard_quick_actions">Quick Actions</string>
     <string name="dashboard_recent_activity">Recent Activity</string>
     <string name="dashboard_no_activity">No local activity recorded yet.</string>
-    <string name="dashboard_action_new_session">New Session</string>
-    <string name="dashboard_action_open_sessions">Manage Sessions</string>
+    <string name="dashboard_action_new_session">Create Profile</string>
+    <string name="dashboard_action_open_sessions">Manage Profiles</string>
     <string name="dashboard_action_open_proxies">Proxy Registry</string>
     <string name="dashboard_action_run_maintenance">Run DB Cleanup</string>
 
-    <!-- Sessions -->
-    <string name="sessions_title">Browser Sessions</string>
-    <string name="sessions_search_placeholder">Search sessions, URLs, or groups…</string>
+    <!-- Profiles -->
+    <string name="sessions_title">Profiles</string>
+    <string name="sessions_search_placeholder">Search profiles, websites, or folders…</string>
     <string name="sessions_filter_all">All</string>
     <string name="sessions_filter_active">Active</string>
     <string name="sessions_filter_paused">Paused</string>
     <string name="sessions_filter_archived">Archived</string>
-    <string name="sessions_empty_title">No Browser Sessions Yet</string>
-    <string name="sessions_empty_subtitle">Create your first session container to organize workspaces, tabs, and future engine bindings.</string>
-    <string name="sessions_search_empty_title">No Matching Sessions</string>
-    <string name="sessions_search_empty_subtitle">Try a different keyword or clear the active status filter.</string>
-    <string name="sessions_create_button">Create Session</string>
-    <string name="sessions_edit_title">Edit Session</string>
-    <string name="sessions_create_title">New Browser Session</string>
-    <string name="sessions_delete_confirm_title">Delete Session?</string>
+    <string name="sessions_empty_title">No Profiles Yet</string>
+    <string name="sessions_empty_subtitle">Create your first browser profile to keep websites, logins, and tabs neatly organized in separate spaces.</string>
+    <string name="sessions_search_empty_title">No Matching Profiles</string>
+    <string name="sessions_search_empty_subtitle">Try a different keyword or clear the active filter.</string>
+    <string name="sessions_create_button">Create Profile</string>
+    <string name="sessions_edit_title">Edit Profile</string>
+    <string name="sessions_create_title">Create Profile</string>
+    <string name="sessions_delete_confirm_title">Delete Profile?</string>
     <string name="sessions_delete_confirm_body">This permanently removes \"%1$s\" and all of its saved tabs from local storage.</string>
     <string name="sessions_tabs_section">Saved Tabs (%1$d)</string>
     <string name="sessions_add_tab">Add Tab</string>
+    <string name="cd_duplicate_profile">Duplicate profile</string>
+    <string name="cd_profile_more_options">More profile options</string>
 
     <!-- Proxies -->
     <string name="proxies_title">Proxy Registry</string>
@@ -107,7 +109,7 @@
     <string name="cd_browser_new_tab">Create new tab</string>
     <string name="cd_browser_tabs">Switch tabs</string>
     <string name="cd_browser_menu">Browser options</string>
-    <string name="cd_browser_exit">Return to sessions</string>
+    <string name="cd_browser_exit">Back to profiles</string>
     <string name="cd_browser_close_tab">Close tab %1$s</string>
     <string name="cd_browser_profile_info">Profile %1$s, %2$s. Tap for profile details</string>
     <string name="browser_all_tabs_menu">All Tabs (%1$d)</string>

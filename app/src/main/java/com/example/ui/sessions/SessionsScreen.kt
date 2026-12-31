@@ -1,6 +1,5 @@
 package com.example.ui.sessions
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,7 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,37 +17,28 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material.icons.outlined.Hub
-import androidx.compose.material.icons.outlined.OpenInBrowser
-import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Storage
-import androidx.compose.material.icons.outlined.Tab
-import androidx.compose.material.icons.outlined.WebAsset
+import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,22 +49,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.domain.model.BrowserSession
-import com.example.domain.model.ProxyProfile
 import com.example.domain.model.SessionStatus
-import com.example.domain.model.SessionTab
-import com.example.engine.profile.ProfileStorageStatus
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorStateView
 import com.example.ui.components.LoadingStateView
-import com.example.ui.components.StatusPill
-import com.example.ui.components.formatTimestamp
 import com.example.ui.state.UiState
-import com.example.ui.theme.MonoCodeStyle
 
 @Composable
 fun SessionsScreen(
@@ -87,6 +72,7 @@ fun SessionsScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val statusFilter by viewModel.statusFilter.collectAsStateWithLifecycle()
+    val sortOption by viewModel.sortOption.collectAsStateWithLifecycle()
     val expandedSessionId by viewModel.expandedSessionId.collectAsStateWithLifecycle()
     val actionError by viewModel.actionError.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
@@ -99,6 +85,7 @@ fun SessionsScreen(
     var sessionPendingDelete by remember { mutableStateOf<BrowserSession?>(null) }
     var tabTargetSession by remember { mutableStateOf<BrowserSession?>(null) }
     var storageTargetSession by remember { mutableStateOf<BrowserSession?>(null) }
+    var showSortMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(openCreateInitially) {
         if (openCreateInitially) {
@@ -117,6 +104,14 @@ fun SessionsScreen(
         }
     }
 
+    val successData = (uiState as? UiState.Success)?.data
+    val profileCountText = when (val count = successData?.sessions?.size) {
+        null -> "Independent browser spaces"
+        0 -> "Ready for your first profile"
+        1 -> "1 profile · Separate browsing space"
+        else -> "$count profiles · Separate browsing spaces"
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -124,7 +119,7 @@ fun SessionsScreen(
                 .widthIn(max = 760.dp)
                 .align(Alignment.TopCenter)
         ) {
-            // Header + Search + Filter Chips
+            // Header with prominent Create Profile CTA + Search + Filter & Sort row
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -136,16 +131,49 @@ fun SessionsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = stringResource(R.string.sessions_title),
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onBackground
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Persistent Room workspace containers",
+                            text = profileCountText,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Button(
+                        onClick = {
+                            editingSession = null
+                            viewModel.clearActionError()
+                            showEditorDialog = true
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("create_session_fab")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.sessions_create_button),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1
                         )
                     }
                 }
@@ -180,28 +208,94 @@ fun SessionsScreen(
                         .testTag("sessions_search_input")
                 )
 
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        FilterChip(
-                            selected = statusFilter == null,
-                            onClick = { viewModel.onStatusFilterChange(null) },
-                            label = { Text(stringResource(R.string.sessions_filter_all)) },
-                            modifier = Modifier.testTag("filter_all")
-                        )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LazyRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        item {
+                            FilterChip(
+                                selected = statusFilter == null,
+                                onClick = { viewModel.onStatusFilterChange(null) },
+                                label = { Text(stringResource(R.string.sessions_filter_all)) },
+                                modifier = Modifier.testTag("filter_all")
+                            )
+                        }
+                        items(SessionStatus.entries) { status ->
+                            FilterChip(
+                                selected = statusFilter == status,
+                                onClick = { viewModel.onStatusFilterChange(status) },
+                                label = { Text(status.label) },
+                                modifier = Modifier.testTag("filter_${status.name.lowercase()}")
+                            )
+                        }
                     }
-                    items(SessionStatus.entries) { status ->
-                        FilterChip(
-                            selected = statusFilter == status,
-                            onClick = { viewModel.onStatusFilterChange(status) },
-                            label = { Text(status.label) },
-                            modifier = Modifier.testTag("filter_${status.name.lowercase()}")
-                        )
+
+                    Box {
+                        Surface(
+                            onClick = { showSortMenu = true },
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("profile_sort_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Sort,
+                                    contentDescription = "Sort profiles",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = sortOption.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showSortMenu,
+                            onDismissRequest = { showSortMenu = false }
+                        ) {
+                            ProfileSortOption.entries.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = option.label,
+                                            fontWeight = if (option == sortOption) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (option == sortOption) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        viewModel.onSortOptionChange(option)
+                                        showSortMenu = false
+                                    },
+                                    modifier = Modifier.testTag("sort_option_${option.name.lowercase()}")
+                                )
+                            }
+                        }
                     }
                 }
             }
 
             when (val state = uiState) {
-                is UiState.Loading -> LoadingStateView("Loading browser sessions…")
+                is UiState.Loading -> LoadingStateView("Loading browser profiles…")
                 is UiState.Error -> ErrorStateView(
                     message = state.message,
                     onRetry = viewModel::retry
@@ -213,10 +307,15 @@ fun SessionsScreen(
                     }
 
                     if (data.sessions.isEmpty()) {
-                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                        ) {
                             val isFiltering = searchQuery.isNotBlank() || statusFilter != null
                             EmptyStateCard(
-                                icon = Icons.Outlined.WebAsset,
+                                icon = Icons.Outlined.Public,
                                 title = if (isFiltering) {
                                     stringResource(R.string.sessions_search_empty_title)
                                 } else {
@@ -249,8 +348,8 @@ fun SessionsScreen(
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
-                                top = 4.dp,
-                                bottom = 92.dp
+                                top = 2.dp,
+                                bottom = 80.dp
                             ),
                             verticalArrangement = Arrangement.spacedBy(if (data.compactCards) 8.dp else 12.dp)
                         ) {
@@ -263,16 +362,15 @@ fun SessionsScreen(
                                     viewModel.observeTabsForSession(session.id)
                                 }
                                 val tabs by tabsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-
-                                val sessionProfileName = remember(session.id, session.webkitProfileName) {
-                                    viewModel.resolveProfileName(session)
+                                val appearance = remember(session.id, data.appearances) {
+                                    viewModel.resolveAppearance(session, data.appearances)
                                 }
                                 val sessionStorageStatus = viewModel.resolveSessionStorageStatus(session)
                                 val isDeleting = session.id in data.deletingSessionIds
 
-                                SessionCard(
+                                ProfileCard(
                                     session = session,
-                                    profileName = sessionProfileName,
+                                    appearance = appearance,
                                     storageStatus = sessionStorageStatus,
                                     isDeleting = isDeleting,
                                     assignedProxy = session.proxyProfileId?.let { proxyMap[it] },
@@ -280,24 +378,21 @@ fun SessionsScreen(
                                     isExpanded = isExpanded,
                                     tabs = tabs,
                                     onLaunch = { onLaunchSession(session.id) },
-                                    onManageStorage = { storageTargetSession = session },
-                                    onToggleExpand = { viewModel.toggleExpandedSession(session.id) },
-                                    onTogglePin = { viewModel.togglePin(session) },
-                                    onCycleStatus = { viewModel.cycleStatus(session) },
                                     onEdit = {
                                         editingSession = session
                                         viewModel.clearActionError()
                                         showEditorDialog = true
                                     },
+                                    onDuplicate = { viewModel.duplicateSession(session) },
                                     onDelete = {
                                         if (!isDeleting) {
-                                            if (data.confirmBeforeDelete) {
-                                                sessionPendingDelete = session
-                                            } else {
-                                                viewModel.deleteSession(session)
-                                            }
+                                            sessionPendingDelete = session
                                         }
                                     },
+                                    onTogglePin = { viewModel.togglePin(session) },
+                                    onCycleStatus = { viewModel.cycleStatus(session) },
+                                    onManageStorage = { storageTargetSession = session },
+                                    onToggleExpand = { viewModel.toggleExpandedSession(session.id) },
                                     onAddTab = {
                                         viewModel.clearActionError()
                                         tabTargetSession = session
@@ -311,45 +406,42 @@ fun SessionsScreen(
             }
         }
 
-        FloatingActionButton(
-            onClick = {
-                editingSession = null
-                viewModel.clearActionError()
-                showEditorDialog = true
-            },
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp)
-                .testTag("create_session_fab")
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Add,
-                contentDescription = stringResource(R.string.sessions_create_button)
-            )
-        }
-
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
+                .padding(bottom = 16.dp, start = 16.dp, end = 16.dp)
         )
     }
 
-    val currentProxies = (uiState as? UiState.Success)?.data?.proxies.orEmpty()
+    val currentProxies = successData?.proxies.orEmpty()
+    val currentAppearances = successData?.appearances.orEmpty()
 
     if (showEditorDialog) {
+        val initialAppearance = editingSession?.let {
+            viewModel.resolveAppearance(it, currentAppearances)
+        } ?: ProfileAppearance.Default
+
         SessionEditorDialog(
             initialSession = editingSession,
+            initialAppearance = initialAppearance,
             proxies = currentProxies,
             errorMessage = actionError,
             onDismiss = {
                 showEditorDialog = false
                 viewModel.clearActionError()
             },
-            onSave = { id, name, url, group, ua, proxyId, status, notes, pinned ->
+            onCreateInlineProxy = { name, host, portText, protocol, onCreated, onError ->
+                viewModel.createInlineProxy(
+                    name = name,
+                    host = host,
+                    portText = portText,
+                    protocol = protocol,
+                    onCreated = onCreated,
+                    onError = onError
+                )
+            },
+            onSave = { id, name, url, group, ua, proxyId, status, notes, pinned, iconKey, colorKey ->
                 viewModel.saveSession(
                     editingId = id,
                     name = name,
@@ -360,6 +452,8 @@ fun SessionsScreen(
                     status = status,
                     notes = notes,
                     isPinned = pinned,
+                    iconKey = iconKey,
+                    colorKey = colorKey,
                     onSuccess = { showEditorDialog = false }
                 )
             }
@@ -416,388 +510,5 @@ fun SessionsScreen(
             onRetry = viewModel::retryFailedDeletion,
             onDismiss = viewModel::dismissFailedDeletion
         )
-    }
-}
-
-@Composable
-private fun SessionCard(
-    session: BrowserSession,
-    profileName: String,
-    storageStatus: ProfileStorageStatus,
-    isDeleting: Boolean,
-    assignedProxy: ProxyProfile?,
-    compact: Boolean,
-    isExpanded: Boolean,
-    tabs: List<SessionTab>,
-    onLaunch: () -> Unit,
-    onManageStorage: () -> Unit,
-    onToggleExpand: () -> Unit,
-    onTogglePin: () -> Unit,
-    onCycleStatus: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-    onAddTab: () -> Unit,
-    onDeleteTab: (SessionTab) -> Unit
-) {
-    val (pillBg, pillFg) = when (session.status) {
-        SessionStatus.ACTIVE -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.secondary
-        SessionStatus.PAUSED -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.tertiary
-        SessionStatus.ARCHIVED -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val (storageBg, storageFg) = when (storageStatus) {
-        ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f) to MaterialTheme.colorScheme.secondary
-        ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f) to MaterialTheme.colorScheme.tertiary
-        ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f) to MaterialTheme.colorScheme.error
-    }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("session_card_${session.id}"),
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (session.isPinned) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = if (compact) 10.dp else 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = session.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        StatusPill(
-                            label = session.status.label,
-                            containerColor = pillBg,
-                            contentColor = pillFg
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = session.startUrl,
-                        style = MonoCodeStyle,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = onTogglePin,
-                    modifier = Modifier.testTag("pin_session_${session.id}")
-                ) {
-                    Icon(
-                        imageVector = if (session.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                        contentDescription = stringResource(R.string.cd_pin_session),
-                        tint = if (session.isPinned) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            // Honest storage isolation status + profile ID row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                StatusPill(
-                    label = storageStatus.label,
-                    containerColor = storageBg,
-                    contentColor = storageFg,
-                    showDot = storageStatus == ProfileStorageStatus.ISOLATED_STORAGE
-                )
-                Text(
-                    text = profileName,
-                    style = MonoCodeStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            if (!compact) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Group: ${session.profileGroup}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "•",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                    Text(
-                        text = "${session.tabCount} tab(s)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "•",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                    Text(
-                        text = formatTimestamp(session.updatedAtMillis),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                if (assignedProxy != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Hub,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = "Registry Proxy: ${assignedProxy.name} (${assignedProxy.protocol.label} ${assignedProxy.host}:${assignedProxy.port})",
-                            style = MonoCodeStyle,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                if (session.notes.isNotBlank()) {
-                    Text(
-                        text = session.notes,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            // Action row with full 48dp touch targets
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Button(
-                        onClick = onLaunch,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier.testTag("launch_session_${session.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.OpenInBrowser,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Open")
-                    }
-                    TextButton(
-                        onClick = onToggleExpand,
-                        modifier = Modifier.testTag("toggle_tabs_${session.id}")
-                    ) {
-                        Icon(
-                            imageVector = if (isExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(2.dp))
-                        Text("Tabs (${session.tabCount})")
-                    }
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onManageStorage,
-                        modifier = Modifier.testTag("profile_storage_${session.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Storage,
-                            contentDescription = stringResource(R.string.profile_storage_manage),
-                            tint = storageFg,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onEdit,
-                        modifier = Modifier.testTag("edit_session_${session.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Edit,
-                            contentDescription = stringResource(R.string.cd_edit_session),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        enabled = !isDeleting,
-                        modifier = Modifier.testTag("delete_session_${session.id}")
-                    ) {
-                        if (isDeleting) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.Delete,
-                                contentDescription = stringResource(R.string.cd_delete_session),
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (!compact) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start
-                ) {
-                    TextButton(
-                        onClick = onCycleStatus,
-                        modifier = Modifier.testTag("cycle_status_${session.id}")
-                    ) {
-                        Text("Cycle Status (${session.status.label})")
-                    }
-                }
-            }
-
-            AnimatedVisibility(visible = isExpanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = stringResource(R.string.sessions_tabs_section, tabs.size),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        OutlinedButton(
-                            onClick = onAddTab,
-                            modifier = Modifier.testTag("add_tab_button_${session.id}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Add,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(stringResource(R.string.sessions_add_tab))
-                        }
-                    }
-
-                    if (tabs.isEmpty()) {
-                        Text(
-                            text = "No tabs saved for this session yet.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        tabs.forEach { tab ->
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Tab,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = tab.title,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = tab.url,
-                                            style = MonoCodeStyle,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    IconButton(onClick = { onDeleteTab(tab) }) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Close,
-                                            contentDescription = "Remove tab ${tab.title}",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }

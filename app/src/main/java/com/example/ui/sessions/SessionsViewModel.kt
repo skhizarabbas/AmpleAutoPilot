@@ -46,7 +46,9 @@ data class SessionsScreenData(
     val compactCards: Boolean,
     val confirmBeforeDelete: Boolean,
     val deviceStorageStatus: ProfileStorageStatus = ProfileStorageStatus.SHARED_STORAGE,
-    val deletingSessionIds: Set<Long> = emptySet()
+    val deletingSessionIds: Set<Long> = emptySet(),
+    val sortOption: ProfileSortOption = ProfileSortOption.RECENT,
+    val appearances: Map<Long, ProfileAppearance> = emptyMap()
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -55,7 +57,8 @@ class SessionsViewModel(
     private val proxyRepository: ProxyRepository,
     private val settingsRepository: SettingsRepository,
     private val webBrowserEngine: WebBrowserEngine? = null,
-    private val activityLogRepository: ActivityLogRepository? = null
+    private val activityLogRepository: ActivityLogRepository? = null,
+    private val appearanceStore: ProfileAppearanceStore = InMemoryProfileAppearanceStore()
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -63,6 +66,9 @@ class SessionsViewModel(
 
     private val _statusFilter = MutableStateFlow<SessionStatus?>(null)
     val statusFilter: StateFlow<SessionStatus?> = _statusFilter.asStateFlow()
+
+    private val _sortOption = MutableStateFlow(ProfileSortOption.RECENT)
+    val sortOption: StateFlow<ProfileSortOption> = _sortOption.asStateFlow()
 
     private val _expandedSessionId = MutableStateFlow<Long?>(null)
     val expandedSessionId: StateFlow<Long?> = _expandedSessionId.asStateFlow()
@@ -84,29 +90,33 @@ class SessionsViewModel(
     val uiState: StateFlow<UiState<SessionsScreenData>> = combine(
         _searchQuery,
         _statusFilter,
+        _sortOption,
         retryTrigger
-    ) { query, status, _ -> query to status }
-        .flatMapLatest { (query, status) ->
+    ) { query, status, sort, _ -> Triple(query, status, sort) }
+        .flatMapLatest { (query, status, sort) ->
             combine(
                 sessionRepository.observeSessions(query, status),
                 proxyRepository.observeProxies(),
                 settingsRepository.observeSettings(),
-                _deletingSessionIds
-            ) { sessions, proxies, settings, deletingIds ->
+                _deletingSessionIds,
+                appearanceStore.observeAppearances()
+            ) { sessions, proxies, settings, deletingIds, appearances ->
                 val deviceStatus = webBrowserEngine?.inspectStatus()?.storageStatus
                     ?: ProfileStorageStatus.SHARED_STORAGE
                 UiState.Success(
                     SessionsScreenData(
-                        sessions = sessions,
+                        sessions = sortSessions(sessions, sort),
                         proxies = proxies,
                         compactCards = settings.compactSessionCards,
                         confirmBeforeDelete = settings.confirmBeforeDelete,
                         deviceStorageStatus = deviceStatus,
-                        deletingSessionIds = deletingIds
+                        deletingSessionIds = deletingIds,
+                        sortOption = sort,
+                        appearances = appearances
                     )
                 ) as UiState<SessionsScreenData>
             }.catch { error ->
-                emit(UiState.Error(error.message ?: "Failed to load browser sessions."))
+                emit(UiState.Error(error.message ?: "Failed to load browser profiles."))
             }
         }
         .stateIn(
@@ -114,6 +124,39 @@ class SessionsViewModel(
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = UiState.Loading
         )
+
+    private fun sortSessions(
+        sessions: List<BrowserSession>,
+        option: ProfileSortOption
+    ): List<BrowserSession> {
+        val comparator = when (option) {
+            ProfileSortOption.RECENT ->
+                compareByDescending<BrowserSession> { it.isPinned }
+                    .thenByDescending { it.updatedAtMillis }
+            ProfileSortOption.NAME_ASC ->
+                compareByDescending<BrowserSession> { it.isPinned }
+                    .thenBy { it.name.lowercase() }
+            ProfileSortOption.LAST_OPENED ->
+                compareByDescending<BrowserSession> { it.isPinned }
+                    .thenByDescending { it.lastOpenedAtMillis ?: 0L }
+                    .thenByDescending { it.updatedAtMillis }
+            ProfileSortOption.MOST_TABS ->
+                compareByDescending<BrowserSession> { it.isPinned }
+                    .thenByDescending { it.tabCount }
+                    .thenByDescending { it.updatedAtMillis }
+            ProfileSortOption.STATUS ->
+                compareByDescending<BrowserSession> { it.isPinned }
+                    .thenBy {
+                        when (it.status) {
+                            SessionStatus.ACTIVE -> 0
+                            SessionStatus.PAUSED -> 1
+                            SessionStatus.ARCHIVED -> 2
+                        }
+                    }
+                    .thenByDescending { it.updatedAtMillis }
+        }
+        return sessions.sortedWith(comparator)
+    }
 
     fun observeTabsForSession(sessionId: Long): Flow<List<SessionTab>> =
         sessionRepository.observeTabsForSession(sessionId)
@@ -137,6 +180,15 @@ class SessionsViewModel(
         _statusFilter.value = status
     }
 
+    fun onSortOptionChange(option: ProfileSortOption) {
+        _sortOption.value = option
+    }
+
+    fun resolveAppearance(
+        session: BrowserSession,
+        appearances: Map<Long, ProfileAppearance>
+    ): ProfileAppearance = appearances[session.id] ?: defaultAppearanceForSession(session.id)
+
     fun toggleExpandedSession(sessionId: Long) {
         _expandedSessionId.value = if (_expandedSessionId.value == sessionId) null else sessionId
     }
@@ -155,6 +207,8 @@ class SessionsViewModel(
         status: SessionStatus,
         notes: String,
         isPinned: Boolean,
+        iconKey: String? = null,
+        colorKey: String? = null,
         onSuccess: () -> Unit
     ) {
         when (val validation = InputValidator.validateSession(name, startUrl)) {
@@ -169,8 +223,8 @@ class SessionsViewModel(
             runCatching {
                 val deviceStorageKey = webBrowserEngine?.inspectStatus()?.storageStatus?.storageModeKey
                     ?: "UNASSIGNED"
-                if (editingId == null || editingId == 0L) {
-                    sessionRepository.createSession(
+                val targetId = if (editingId == null || editingId == 0L) {
+                    val createdId = sessionRepository.createSession(
                         BrowserSession(
                             name = name.trim(),
                             startUrl = startUrl.trim(),
@@ -183,7 +237,8 @@ class SessionsViewModel(
                             storageMode = deviceStorageKey
                         )
                     )
-                    _snackbarMessage.value = "Session \"${name.trim()}\" created."
+                    _snackbarMessage.value = "Profile \"${name.trim()}\" created."
+                    createdId
                 } else {
                     val existing = sessionRepository.getSessionById(editingId)
                     val preservedProfileName = WebKitProfileNaming.resolveForSession(
@@ -208,12 +263,126 @@ class SessionsViewModel(
                             createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis()
                         )
                     )
-                    _snackbarMessage.value = "Session \"${name.trim()}\" updated."
+                    _snackbarMessage.value = "Profile \"${name.trim()}\" updated."
+                    editingId
+                }
+                if (iconKey != null || colorKey != null) {
+                    val previous = appearanceStore.getAppearance(targetId)
+                        ?: defaultAppearanceForSession(targetId)
+                    appearanceStore.setAppearance(
+                        targetId,
+                        previous.copy(
+                            iconKey = iconKey ?: previous.iconKey,
+                            colorKey = colorKey ?: previous.colorKey
+                        )
+                    )
                 }
             }.onSuccess {
                 onSuccess()
             }.onFailure { error ->
-                _actionError.value = error.message ?: "Could not save session."
+                _actionError.value = error.message ?: "Could not save profile."
+            }
+        }
+    }
+
+    fun duplicateSession(session: BrowserSession) {
+        viewModelScope.launch {
+            runCatching {
+                val baseName = session.name.trim()
+                val suffix = " (Copy)"
+                val maxBaseLen = (64 - suffix.length).coerceAtLeast(1)
+                val copyName = baseName.take(maxBaseLen) + suffix
+                val deviceStorageKey = webBrowserEngine?.inspectStatus()?.storageStatus?.storageModeKey
+                    ?: "UNASSIGNED"
+
+                // Create a brand new session record so it receives its own independent profile container
+                val newId = sessionRepository.createSession(
+                    BrowserSession(
+                        name = copyName,
+                        startUrl = session.startUrl,
+                        profileGroup = session.profileGroup,
+                        userAgentPreset = session.userAgentPreset,
+                        proxyProfileId = session.proxyProfileId,
+                        status = SessionStatus.ACTIVE,
+                        notes = session.notes,
+                        isPinned = false,
+                        storageMode = deviceStorageKey
+                    )
+                )
+
+                // Copy any extra saved tabs beyond the initial seeded start URL tab
+                val originalTabs = sessionRepository.getTabsForSessionOnce(session.id)
+                if (originalTabs.size > 1) {
+                    val seeded = originalTabs.first().url
+                    originalTabs.drop(1).forEach { tab ->
+                        sessionRepository.addTab(
+                            SessionTab(
+                                sessionId = newId,
+                                title = tab.title,
+                                url = tab.url,
+                                isActive = false
+                            )
+                        )
+                    }
+                    // Keep the first tab matching the profile's start URL active if it exists
+                    if (seeded != session.startUrl) {
+                        sessionRepository.getTabsForSessionOnce(newId).firstOrNull()?.let { firstTab ->
+                            sessionRepository.setActiveTab(newId, firstTab.id)
+                        }
+                    }
+                }
+
+                // Copy optional icon/color appearance
+                val originalAppearance = appearanceStore.getAppearance(session.id)
+                if (originalAppearance != null) {
+                    appearanceStore.setAppearance(newId, originalAppearance)
+                }
+
+                activityLogRepository?.log(
+                    category = "PROFILE",
+                    message = "Duplicated profile \"${session.name}\" as \"$copyName\" with a fresh isolated storage space."
+                )
+                copyName
+            }.onSuccess { copyName ->
+                _snackbarMessage.value = "Created \"$copyName\" with its own browser space."
+            }.onFailure { error ->
+                _snackbarMessage.value = error.message ?: "Could not duplicate profile."
+            }
+        }
+    }
+
+    fun createInlineProxy(
+        name: String,
+        host: String,
+        portText: String,
+        protocol: com.example.domain.model.ProxyProtocol,
+        onCreated: (Long) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        when (val validation = InputValidator.validateProxy(name, host, portText)) {
+            is ValidationResult.Invalid -> {
+                onError(validation.message)
+                return
+            }
+            ValidationResult.Valid -> Unit
+        }
+
+        val port = portText.trim().toInt()
+        viewModelScope.launch {
+            runCatching {
+                proxyRepository.upsertProxy(
+                    ProxyProfile(
+                        name = name.trim(),
+                        host = host.trim(),
+                        port = port,
+                        protocol = protocol,
+                        isEnabled = true
+                    )
+                )
+            }.onSuccess { newProxyId ->
+                onCreated(newProxyId)
+            }.onFailure { error ->
+                onError(error.message ?: "Could not save proxy.")
             }
         }
     }
@@ -337,6 +506,7 @@ class SessionsViewModel(
     ) {
         try {
             sessionRepository.deleteSession(session.id, session.name)
+            runCatching { appearanceStore.removeAppearance(session.id) }
             if (_expandedSessionId.value == session.id) {
                 _expandedSessionId.value = null
             }
@@ -538,7 +708,8 @@ class SessionsViewModel(
             proxyRepository: ProxyRepository,
             settingsRepository: SettingsRepository,
             webBrowserEngine: WebBrowserEngine? = null,
-            activityLogRepository: ActivityLogRepository? = null
+            activityLogRepository: ActivityLogRepository? = null,
+            appearanceStore: ProfileAppearanceStore = InMemoryProfileAppearanceStore()
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -547,7 +718,8 @@ class SessionsViewModel(
                     proxyRepository = proxyRepository,
                     settingsRepository = settingsRepository,
                     webBrowserEngine = webBrowserEngine,
-                    activityLogRepository = activityLogRepository
+                    activityLogRepository = activityLogRepository,
+                    appearanceStore = appearanceStore
                 ) as T
             }
         }

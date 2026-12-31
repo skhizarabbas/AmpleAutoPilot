@@ -57,7 +57,7 @@ enum class TopLevelDestination(
     SESSIONS(
         route = AppRoute.Sessions,
         key = "sessions",
-        label = "Sessions",
+        label = "Profiles",
         selectedIcon = Icons.Filled.WebAsset,
         unselectedIcon = Icons.Outlined.WebAsset,
         testTag = "nav_sessions"
