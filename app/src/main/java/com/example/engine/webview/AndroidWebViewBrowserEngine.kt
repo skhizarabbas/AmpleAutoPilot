@@ -27,6 +27,7 @@ import com.example.engine.profile.WebKitProfileBridge
 import com.example.engine.profile.WebKitProfileNaming
 import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android View-hosting bridge so Compose UI can embed a browser viewport
@@ -393,51 +394,88 @@ class AndroidWebViewBrowserEngine(
     /**
      * Clears cookies ONLY for the target isolated profile using Profile.getCookieManager().
      * Never falls back to default-profile CookieManager.getInstance().
+     * Reports [ProfileOperationResult.Success] ONLY when the cookie manager callback returns true,
+     * and [ProfileOperationResult.Failure] when it returns false or an exception occurs.
      */
     override fun clearProfileCookies(
         sessionId: Long,
         profileName: String,
         onComplete: (ProfileOperationResult) -> Unit
     ) {
+        val completed = AtomicBoolean(false)
+        fun completeOnce(result: ProfileOperationResult) {
+            if (completed.compareAndSet(false, true)) {
+                onComplete(result)
+            }
+        }
+
         if (!isMultiProfileSupported()) {
-            onComplete(
+            completeOnce(
                 ProfileOperationResult.UnsupportedFallback(
                     "Device WebView does not support MULTI_PROFILE. Use explicit shared data cleanup instead."
                 )
             )
             return
         }
-        val resolvedName = getSessionProfileName(sessionId, profileName)
-        val invoked = runCatching {
-            profileBridge.clearProfileCookies(resolvedName) { _ ->
-                // Clear transient cache/form data only on WebViews belonging to this session
-                synchronized(liveWebViews) {
-                    liveWebViews.values
-                        .filter { it.sessionId == sessionId }
-                        .forEach { entry ->
-                            runCatching {
-                                entry.webView.clearCache(true)
-                                entry.webView.clearFormData()
-                            }
-                        }
-                }
-                onComplete(
-                    ProfileOperationResult.Success(
-                        "Cleared cookies for isolated profile $resolvedName."
-                    )
+        val resolvedName = runCatching {
+            getSessionProfileName(sessionId, profileName)
+        }.getOrElse { error ->
+            completeOnce(
+                ProfileOperationResult.Failure(
+                    reason = "Invalid profile identifier for session #$sessionId: ${error.message ?: error::class.simpleName}",
+                    cause = error
                 )
+            )
+            return
+        }
+
+        val invoked = runCatching {
+            profileBridge.clearProfileCookies(resolvedName) { removed ->
+                runCatching {
+                    if (!removed) {
+                        completeOnce(
+                            ProfileOperationResult.Failure(
+                                reason = "Cookie removal did not succeed for isolated profile $resolvedName (cookie manager returned false)."
+                            )
+                        )
+                        return@runCatching
+                    }
+                    // Clear transient cache/form data only on WebViews belonging to this session
+                    synchronized(liveWebViews) {
+                        liveWebViews.values
+                            .filter { it.sessionId == sessionId }
+                            .forEach { entry ->
+                                runCatching {
+                                    entry.webView.clearCache(true)
+                                    entry.webView.clearFormData()
+                                }
+                            }
+                    }
+                    completeOnce(
+                        ProfileOperationResult.Success(
+                            "Cleared cookies for isolated profile $resolvedName."
+                        )
+                    )
+                }.onFailure { callbackError ->
+                    completeOnce(
+                        ProfileOperationResult.Failure(
+                            reason = "Cookie cleanup callback failed for profile $resolvedName: ${callbackError.message ?: callbackError::class.simpleName}",
+                            cause = callbackError
+                        )
+                    )
+                }
             }
         }.getOrElse { error ->
-            onComplete(
+            completeOnce(
                 ProfileOperationResult.Failure(
-                    reason = "Failed to clear cookies for profile $resolvedName.",
+                    reason = "Failed to clear cookies for profile $resolvedName: ${error.message ?: error::class.simpleName}",
                     cause = error
                 )
             )
             return
         }
         if (!invoked) {
-            onComplete(
+            completeOnce(
                 ProfileOperationResult.Failure(
                     reason = "WebKit ProfileStore rejected cookie clear for profile $resolvedName."
                 )

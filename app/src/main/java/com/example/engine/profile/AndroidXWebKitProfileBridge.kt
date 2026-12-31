@@ -50,21 +50,21 @@ class AndroidXWebKitProfileBridge : WebKitProfileBridge {
     /**
      * Clears cookies ONLY for [profileName] via Profile.getCookieManager().
      * Never invokes the default-profile CookieManager.getInstance().
+     * Reports the actual Boolean outcome of removeAllCookies (and flush safety) to [onComplete],
+     * and propagates synchronous ProfileStore exceptions to the caller rather than swallowing them.
      */
     override fun clearProfileCookies(profileName: String, onComplete: (Boolean) -> Unit): Boolean {
         if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
             return false
         }
-        return runCatching {
-            val profile = ProfileStore.getInstance().getProfile(profileName)
-                ?: ProfileStore.getInstance().getOrCreateProfile(profileName)
-            val cookieManager = profile.cookieManager
-            cookieManager.removeAllCookies { removed ->
-                cookieManager.flush()
-                onComplete(removed)
-            }
-            true
-        }.getOrDefault(false)
+        val profile = ProfileStore.getInstance().getProfile(profileName)
+            ?: ProfileStore.getInstance().getOrCreateProfile(profileName)
+        val cookieManager = profile.cookieManager
+        cookieManager.removeAllCookies { removed ->
+            val flushSucceeded = runCatching { cookieManager.flush() }.isSuccess
+            onComplete(removed && flushSucceeded)
+        }
+        return true
     }
 
     /**
@@ -75,12 +75,10 @@ class AndroidXWebKitProfileBridge : WebKitProfileBridge {
         if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
             return false
         }
-        return runCatching {
-            val profile = ProfileStore.getInstance().getProfile(profileName)
-                ?: ProfileStore.getInstance().getOrCreateProfile(profileName)
-            profile.webStorage.deleteAllData()
-            true
-        }.getOrDefault(false)
+        val profile = ProfileStore.getInstance().getProfile(profileName)
+            ?: ProfileStore.getInstance().getOrCreateProfile(profileName)
+        profile.webStorage.deleteAllData()
+        return true
     }
 
     /**
@@ -91,14 +89,12 @@ class AndroidXWebKitProfileBridge : WebKitProfileBridge {
         if (!isMultiProfileSupported() || !WebKitProfileNaming.isValidManagedProfileName(profileName)) {
             return false
         }
-        return runCatching {
-            val store = ProfileStore.getInstance()
-            if (store.getProfile(profileName) == null) {
-                true
-            } else {
-                store.deleteProfile(profileName)
-            }
-        }.getOrDefault(false)
+        val store = ProfileStore.getInstance()
+        return if (store.getProfile(profileName) == null) {
+            true
+        } else {
+            store.deleteProfile(profileName)
+        }
     }
 
     override fun getAllProfileNames(): List<String> {

@@ -542,3 +542,56 @@ fun SessionProfileStorageDialog(
         }
     )
 }
+
+@Composable
+fun DeleteSessionFailureDialog(
+    failure: FailedSessionDeletion,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = {
+            Text(
+                text = "Profile Cleanup Failed",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.error
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = failure.reason,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Retained Session: ${failure.session.name} (${failure.profileName})",
+                    style = com.example.ui.theme.MonoCodeStyle,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onRetry,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                modifier = Modifier.testTag("retry_delete_session_button")
+            ) {
+                Text(stringResource(R.string.action_retry))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dismiss_delete_failure_button")
+            ) {
+                Text("Keep Session")
+            }
+        }
+    )
+}

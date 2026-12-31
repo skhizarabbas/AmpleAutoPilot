@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material.icons.outlined.WebAsset
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -89,6 +90,7 @@ fun SessionsScreen(
     val expandedSessionId by viewModel.expandedSessionId.collectAsStateWithLifecycle()
     val actionError by viewModel.actionError.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val failedDeletion by viewModel.failedDeletion.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -266,11 +268,13 @@ fun SessionsScreen(
                                     viewModel.resolveProfileName(session)
                                 }
                                 val sessionStorageStatus = viewModel.resolveSessionStorageStatus(session)
+                                val isDeleting = session.id in data.deletingSessionIds
 
                                 SessionCard(
                                     session = session,
                                     profileName = sessionProfileName,
                                     storageStatus = sessionStorageStatus,
+                                    isDeleting = isDeleting,
                                     assignedProxy = session.proxyProfileId?.let { proxyMap[it] },
                                     compact = data.compactCards,
                                     isExpanded = isExpanded,
@@ -286,10 +290,12 @@ fun SessionsScreen(
                                         showEditorDialog = true
                                     },
                                     onDelete = {
-                                        if (data.confirmBeforeDelete) {
-                                            sessionPendingDelete = session
-                                        } else {
-                                            viewModel.deleteSession(session)
+                                        if (!isDeleting) {
+                                            if (data.confirmBeforeDelete) {
+                                                sessionPendingDelete = session
+                                            } else {
+                                                viewModel.deleteSession(session)
+                                            }
                                         }
                                     },
                                     onAddTab = {
@@ -403,6 +409,14 @@ fun SessionsScreen(
             onDismiss = { storageTargetSession = null }
         )
     }
+
+    failedDeletion?.let { failure ->
+        DeleteSessionFailureDialog(
+            failure = failure,
+            onRetry = viewModel::retryFailedDeletion,
+            onDismiss = viewModel::dismissFailedDeletion
+        )
+    }
 }
 
 @Composable
@@ -410,6 +424,7 @@ private fun SessionCard(
     session: BrowserSession,
     profileName: String,
     storageStatus: ProfileStorageStatus,
+    isDeleting: Boolean,
     assignedProxy: ProxyProfile?,
     compact: Boolean,
     isExpanded: Boolean,
@@ -660,14 +675,23 @@ private fun SessionCard(
                     }
                     IconButton(
                         onClick = onDelete,
+                        enabled = !isDeleting,
                         modifier = Modifier.testTag("delete_session_${session.id}")
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Delete,
-                            contentDescription = stringResource(R.string.cd_delete_session),
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        if (isDeleting) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.Delete,
+                                contentDescription = stringResource(R.string.cd_delete_session),
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }

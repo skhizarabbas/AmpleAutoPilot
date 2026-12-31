@@ -19,6 +19,7 @@ import com.example.engine.profile.ProfileOperationResult
 import com.example.engine.profile.ProfileStorageStatus
 import com.example.engine.profile.WebKitProfileNaming
 import com.example.ui.state.UiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,14 +30,22 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class FailedSessionDeletion(
+    val session: BrowserSession,
+    val profileName: String,
+    val reason: String
+)
 
 data class SessionsScreenData(
     val sessions: List<BrowserSession>,
     val proxies: List<ProxyProfile>,
     val compactCards: Boolean,
     val confirmBeforeDelete: Boolean,
-    val deviceStorageStatus: ProfileStorageStatus = ProfileStorageStatus.SHARED_STORAGE
+    val deviceStorageStatus: ProfileStorageStatus = ProfileStorageStatus.SHARED_STORAGE,
+    val deletingSessionIds: Set<Long> = emptySet()
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -63,6 +72,12 @@ class SessionsViewModel(
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    private val _deletingSessionIds = MutableStateFlow<Set<Long>>(emptySet())
+    val deletingSessionIds: StateFlow<Set<Long>> = _deletingSessionIds.asStateFlow()
+
+    private val _failedDeletion = MutableStateFlow<FailedSessionDeletion?>(null)
+    val failedDeletion: StateFlow<FailedSessionDeletion?> = _failedDeletion.asStateFlow()
+
     private val retryTrigger = MutableStateFlow(0)
 
     val uiState: StateFlow<UiState<SessionsScreenData>> = combine(
@@ -74,8 +89,9 @@ class SessionsViewModel(
             combine(
                 sessionRepository.observeSessions(query, status),
                 proxyRepository.observeProxies(),
-                settingsRepository.observeSettings()
-            ) { sessions, proxies, settings ->
+                settingsRepository.observeSettings(),
+                _deletingSessionIds
+            ) { sessions, proxies, settings, deletingIds ->
                 val deviceStatus = webBrowserEngine?.inspectStatus()?.storageStatus
                     ?: ProfileStorageStatus.SHARED_STORAGE
                 UiState.Success(
@@ -84,7 +100,8 @@ class SessionsViewModel(
                         proxies = proxies,
                         compactCards = settings.compactSessionCards,
                         confirmBeforeDelete = settings.confirmBeforeDelete,
-                        deviceStorageStatus = deviceStatus
+                        deviceStorageStatus = deviceStatus,
+                        deletingSessionIds = deletingIds
                     )
                 ) as UiState<SessionsScreenData>
             }.catch { error ->
@@ -201,27 +218,65 @@ class SessionsViewModel(
     }
 
     fun deleteSession(session: BrowserSession) {
+        // Prevent duplicate concurrent deletion runs for the same session
+        var acquired = false
+        _deletingSessionIds.update { current ->
+            if (session.id in current) {
+                current
+            } else {
+                acquired = true
+                current + session.id
+            }
+        }
+        if (!acquired) return
+
+        if (_failedDeletion.value?.session?.id == session.id) {
+            _failedDeletion.value = null
+        }
+
         viewModelScope.launch {
-            runCatching {
-                val profileName = resolveProfileName(session)
+            val profileName = resolveProfileName(session)
+            try {
                 val profileDeletionResult = webBrowserEngine?.deleteProfileData(
                     sessionId = session.id,
                     profileName = profileName,
                     releaseActiveWebViewsFirst = true
                 )
 
-                if (profileDeletionResult is ProfileOperationResult.BlockedActiveWebViews) {
-                    _snackbarMessage.value = profileDeletionResult.reason
-                    return@runCatching
-                }
-
-                sessionRepository.deleteSession(session.id, session.name)
-                if (_expandedSessionId.value == session.id) {
-                    _expandedSessionId.value = null
-                }
-
                 when (profileDeletionResult) {
+                    is ProfileOperationResult.BlockedActiveWebViews -> {
+                        val message = "Could not clean up profile data ($profileName) because active browser views are still open. \"${session.name}\" was retained so you can retry."
+                        activityLogRepository?.log(
+                            category = "PROFILE",
+                            message = profileDeletionResult.reason,
+                            severity = ActivitySeverity.WARNING
+                        )
+                        _failedDeletion.value = FailedSessionDeletion(
+                            session = session,
+                            profileName = profileName,
+                            reason = message
+                        )
+                        _snackbarMessage.value = message
+                    }
+                    is ProfileOperationResult.Failure -> {
+                        val message = "Profile cleanup failed for \"$profileName\": ${profileDeletionResult.reason} Session \"${session.name}\" was retained so you can retry."
+                        activityLogRepository?.log(
+                            category = "PROFILE",
+                            message = message,
+                            severity = ActivitySeverity.ERROR
+                        )
+                        _failedDeletion.value = FailedSessionDeletion(
+                            session = session,
+                            profileName = profileName,
+                            reason = message
+                        )
+                        _snackbarMessage.value = message
+                    }
                     is ProfileOperationResult.Success -> {
+                        sessionRepository.deleteSession(session.id, session.name)
+                        if (_expandedSessionId.value == session.id) {
+                            _expandedSessionId.value = null
+                        }
                         activityLogRepository?.log(
                             category = "PROFILE",
                             message = profileDeletionResult.message,
@@ -230,24 +285,52 @@ class SessionsViewModel(
                         _snackbarMessage.value = "Deleted \"${session.name}\" and its isolated WebKit profile."
                     }
                     is ProfileOperationResult.UnsupportedFallback -> {
+                        // Shared-storage fallback: session WebViews were closed without wiping shared cookies.
+                        sessionRepository.deleteSession(session.id, session.name)
+                        if (_expandedSessionId.value == session.id) {
+                            _expandedSessionId.value = null
+                        }
                         _snackbarMessage.value = "Deleted \"${session.name}\" (shared cookies kept for other sessions)."
                     }
-                    is ProfileOperationResult.Failure -> {
-                        activityLogRepository?.log(
-                            category = "PROFILE",
-                            message = profileDeletionResult.reason,
-                            severity = ActivitySeverity.ERROR
-                        )
-                        _snackbarMessage.value = "Deleted \"${session.name}\", but WebKit profile cleanup reported: ${profileDeletionResult.reason}"
-                    }
-                    else -> {
+                    null -> {
+                        sessionRepository.deleteSession(session.id, session.name)
+                        if (_expandedSessionId.value == session.id) {
+                            _expandedSessionId.value = null
+                        }
                         _snackbarMessage.value = "Deleted \"${session.name}\"."
                     }
                 }
-            }.onFailure { error ->
-                _snackbarMessage.value = error.message ?: "Failed to delete session."
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Throwable) {
+                val message = "Profile cleanup failed for \"$profileName\": ${error.message ?: "Unexpected error"}. Session \"${session.name}\" was retained so you can retry."
+                runCatching {
+                    activityLogRepository?.log(
+                        category = "PROFILE",
+                        message = message,
+                        severity = ActivitySeverity.ERROR
+                    )
+                }
+                _failedDeletion.value = FailedSessionDeletion(
+                    session = session,
+                    profileName = profileName,
+                    reason = message
+                )
+                _snackbarMessage.value = message
+            } finally {
+                _deletingSessionIds.update { it - session.id }
             }
         }
+    }
+
+    fun retryFailedDeletion() {
+        val pending = _failedDeletion.value ?: return
+        _failedDeletion.value = null
+        deleteSession(pending.session)
+    }
+
+    fun dismissFailedDeletion() {
+        _failedDeletion.value = null
     }
 
     fun clearSessionProfileCookies(session: BrowserSession) {
