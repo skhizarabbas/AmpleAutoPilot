@@ -48,6 +48,28 @@ const authAttemptsByRequestId = new Map();
 
 let globalFailClosedForUnmapped = true;
 let nativePort = null;
+// Strictly scoped ephemeral loopback port (> 1024) for Phase 4B.2 local no-proxy storage probes only (0 = disabled)
+let authorizedLoopbackProbePort = 0;
+
+function isAuthorizedLocalLoopbackProbeUrl(rawUrl) {
+  if (!authorizedLoopbackProbePort || authorizedLoopbackProbePort <= 1024) {
+    return false;
+  }
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === "http:" &&
+      parsed.hostname === "127.0.0.1" &&
+      Number(parsed.port) === authorizedLoopbackProbePort &&
+      parsed.pathname.startsWith("/poc_probe/")
+    );
+  } catch (_ignored) {
+    return false;
+  }
+}
 
 function normalizeCookieStoreId(raw) {
   return typeof raw === "string" ? raw.trim() : "";
@@ -112,6 +134,7 @@ function clearAllRouterOwnershipState() {
   sessionIdByTabId.clear();
   pendingHandshakesBySessionId.clear();
   authAttemptsByRequestId.clear();
+  authorizedLoopbackProbePort = 0;
 }
 
 function sanitizeUrlForTelemetry(rawUrl) {
@@ -320,6 +343,50 @@ function handleNativeCommand(message) {
 
     case "apply_webrtc_policy": {
       applyWebRtcPrivacyPolicy();
+      break;
+    }
+
+    case "set_local_loopback_probe_port": {
+      const requestedPort = Number(message.port);
+      if (Number.isInteger(requestedPort) && requestedPort > 1024 && requestedPort <= 65535) {
+        authorizedLoopbackProbePort = requestedPort;
+        sendTelemetry({
+          type: "loopback_probe_port_configured",
+          detail: `Authorized strictly scoped 127.0.0.1:${authorizedLoopbackProbePort}/poc_probe/ for bound-session local storage verification`
+        });
+      } else {
+        authorizedLoopbackProbePort = 0;
+        sendTelemetry({
+          type: "loopback_probe_port_cleared",
+          detail: "Cleared local loopback probe port authorization"
+        });
+      }
+      break;
+    }
+
+    case "disconnect_port_for_test": {
+      const reconnectAfterMs = Number(message.reconnectAfterMs || 0);
+      const portToClose = nativePort;
+      nativePort = null;
+      clearAllRouterOwnershipState();
+      if (portToClose && typeof portToClose.disconnect === "function") {
+        try {
+          portToClose.disconnect();
+        } catch (_ignored) {
+          // Ignore disconnect errors in test harness
+        }
+      }
+      if (
+        Number.isFinite(reconnectAfterMs) &&
+        reconnectAfterMs > 0 &&
+        typeof setTimeout === "function"
+      ) {
+        setTimeout(() => {
+          if (!nativePort) {
+            connectNativePort();
+          }
+        }, Math.min(reconnectAfterMs, 10000));
+      }
       break;
     }
 
@@ -552,6 +619,25 @@ browser.webRequest.onBeforeRequest.addListener(
 
     const safeUrl = sanitizeUrlForTelemetry(details.url);
 
+    // Strictly scoped Phase 4B.2 local loopback storage probe: ONLY for bound trusted_tab sessions
+    // targeting http://127.0.0.1:<authorizedLoopbackProbePort>/poc_probe/... (never external hosts or ambiguous/unmapped requests)
+    if (
+      resolved.resolutionKind === "trusted_tab" &&
+      isAuthorizedLocalLoopbackProbeUrl(details.url)
+    ) {
+      sendTelemetry({
+        type: "local_loopback_probe_allowed",
+        sessionId: resolved.sessionId,
+        tabId: resolved.tabId,
+        cookieStoreId: resolved.cookieStoreId,
+        matchedBy: resolved.matchedBy,
+        url: safeUrl,
+        proxySummary: "LOCAL_LOOPBACK_PROBE",
+        detail: `Allowed strictly scoped local 127.0.0.1 storage probe for bound ${resolved.sessionId}`
+      });
+      return {};
+    }
+
     if (!resolved.route) {
       if (globalFailClosedForUnmapped) {
         const isBackground = resolved.tabId < 0;
@@ -632,6 +718,24 @@ browser.proxy.onRequest.addListener(
     }
 
     const safeUrl = sanitizeUrlForTelemetry(details.url);
+
+    // Strictly scoped Phase 4B.2 local loopback storage probe: ONLY for bound trusted_tab sessions
+    if (
+      resolved.resolutionKind === "trusted_tab" &&
+      isAuthorizedLocalLoopbackProbeUrl(details.url)
+    ) {
+      sendTelemetry({
+        type: "proxy_local_loopback_probe",
+        sessionId: resolved.sessionId,
+        tabId: resolved.tabId,
+        cookieStoreId: resolved.cookieStoreId,
+        matchedBy: resolved.matchedBy,
+        url: safeUrl,
+        proxySummary: "LOCAL_LOOPBACK_PROBE",
+        detail: `Routed strictly scoped 127.0.0.1 storage probe locally for bound ${resolved.sessionId}`
+      });
+      return { type: "direct" };
+    }
 
     if (!resolved.route) {
       if (globalFailClosedForUnmapped) {

@@ -81,6 +81,7 @@ fun ExperimentalGeckoPocScreen(
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val forms by viewModel.forms.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetryEvents.collectAsStateWithLifecycle()
+    val noProxyVerification by viewModel.noProxyVerificationState.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -169,6 +170,17 @@ fun ExperimentalGeckoPocScreen(
                         onInitializeBoth = viewModel::initializeAndOpenBothSessions,
                         onLoadBoth = viewModel::loadBothSessionsSimultaneously,
                         onToggleGlobalFailClosed = viewModel::setGlobalFailClosedForUnmapped
+                    )
+                }
+
+                item {
+                    ExperimentalNoProxyVerificationSection(
+                        state = noProxyVerification,
+                        onRunAll = viewModel::runAllNoProxyChecks,
+                        onRunHandshake = viewModel::runHandshakeNoProxyChecks,
+                        onRunStorage = viewModel::runStorageNoProxyChecks,
+                        onRunLifecycle = viewModel::runLifecycleNoProxyChecks,
+                        onReset = viewModel::resetNoProxyChecks
                     )
                 }
 

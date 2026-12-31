@@ -3,6 +3,7 @@ package com.example.experimental.geckoview.ui
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import com.example.experimental.geckoview.ExperimentalGeckoProxyEngine
 import com.example.experimental.geckoview.ExperimentalProxyConfig
 import com.example.experimental.geckoview.ExperimentalProxyProtocol
@@ -11,6 +12,8 @@ import com.example.experimental.geckoview.ExperimentalRuntimeDiagnostics
 import com.example.experimental.geckoview.ExperimentalSessionSlot
 import com.example.experimental.geckoview.ExperimentalSessionState
 import com.example.experimental.geckoview.GeckoViewPocEngineImpl
+import com.example.experimental.geckoview.NoProxyVerificationRunner
+import com.example.experimental.geckoview.NoProxyVerificationState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +39,12 @@ class ExperimentalGeckoViewModel(
     val runtimeDiagnostics: StateFlow<ExperimentalRuntimeDiagnostics> = engine.runtimeDiagnostics
     val sessions: StateFlow<Map<ExperimentalSessionSlot, ExperimentalSessionState>> = engine.sessions
     val telemetryEvents: StateFlow<List<ExperimentalProxyTelemetryEvent>> = engine.telemetryEvents
+
+    private val verificationRunner = NoProxyVerificationRunner(
+        engine = engine,
+        scope = viewModelScope
+    )
+    val noProxyVerificationState: StateFlow<NoProxyVerificationState> = verificationRunner.state
 
     private val _forms = MutableStateFlow(
         mapOf(
@@ -163,10 +172,17 @@ class ExperimentalGeckoViewModel(
         _statusMessage.value = null
     }
 
+    fun runAllNoProxyChecks() = verificationRunner.runAllChecks()
+    fun runHandshakeNoProxyChecks() = verificationRunner.runHandshakeChecks()
+    fun runStorageNoProxyChecks() = verificationRunner.runStorageIsolationChecks()
+    fun runLifecycleNoProxyChecks() = verificationRunner.runLifecycleAndFailClosedChecks()
+    fun resetNoProxyChecks() = verificationRunner.reset()
+
     fun getLiveGeckoSession(slot: ExperimentalSessionSlot): GeckoSession? =
         engine.getLiveGeckoSession(slot)
 
     override fun onCleared() {
+        verificationRunner.shutdown()
         engine.shutdown()
         super.onCleared()
     }

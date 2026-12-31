@@ -233,25 +233,112 @@ After Phase 4B.1.2, source audit identified one remaining security gap: in both 
 
 ---
 
-## 8. Physical-Device Verification Checklist (Still Required Before Phase 4C)
+## 8. Phase 4B.2 — No-Proxy Physical Device Verification (Redmi Note 14 / 24117RN76G / Android 16 / HyperOS)
 
-Install `app/build/outputs/apk/debug/app-debug.apk` on a physical Android device (e.g., Redmi Note 14) connected to a controlled test network with two real proxy servers (**Proxy A**: authenticated HTTP/HTTPS; **Proxy B**: authenticated RFC 1929 SOCKS5) and execute:
+### 8.1 Objective & Strict Scope Protection
 
-1. **Deterministic Local Handshake Check:** Open **Settings → Experimental Labs (Phase 4B PoC) → Open Lab → Start A & B**. Confirm `moz-extension://<uuid>/handshake.html` loads cleanly in both Session A and Session B, both reach `Handshake: Bound` with distinct non-negative `tabId`s, and record actual `cookieStoreId` values emitted by GeckoView 143 (verifying whether they are distinct, generic, or trigger `cookie_store_collision`).
-2. **Simultaneous Dual-Proxy Egress & Subresources:** Assign Proxy A to Session A and Proxy B to Session B; tap **Load Both URLs** (`https://api.ipify.org?format=json` and a multi-subresource page). Confirm via proxy server logs that Session A exits strictly via Proxy A and Session B exits strictly via Proxy B with zero cross-routing.
-3. **Cookie & Storage Isolation Check:** Set distinct cookies in Session A and Session B (`httpbin.org/cookies/set`), confirm each reads only its own cookie, and confirm **Clear Storage** on Session A leaves Session B's cookies intact.
-4. **Background / Service Worker & Ambiguous-Store Check:** Load a Service Worker page and verify telemetry shows whether `tabId == -1` requests are blocked fail-closed as designed; verify zero credentials, URLs (on collision/ambiguous blocks), or query strings appear in telemetry.
-5. **Proxy Auth Failure & Recovery Check:** Supply wrong credentials for HTTP Proxy A and SOCKS5 Proxy B; confirm clean fail-closed cancellation after 2 attempts (`authFailed` stays blocked until updated credentials are applied).
-6. **Fail-Closed & Disconnect Check:** Shut down Proxy A while Proxy B remains live; verify via router/packet capture that zero direct packets leave for the destination host while Session B continues operating.
-7. **DNS, WebRTC & Memory Check:** Capture local DNS traffic during SOCKS5 navigation (`remoteDns = ON`), test WebRTC ICE candidates (with and without debug `configFilePath` expectations), and record live `runtimeStartupMs`, PSS MB, and JVM heap MB on Redmi Note 14 (including 2-minute backgrounding recovery).
+Phase 4B.2 adds an on-device, self-contained **No-Proxy Verification Suite** inside the existing experimental **GeckoView PoC Lab** (`Settings → Experimental Labs (Phase 4B PoC) → Open Lab`) so that **Redmi Note 14 (`24117RN76G`, Android 16 / HyperOS)** can verify real GeckoView 143 runtime behavior **without live proxy servers or internet access**:
+
+- **Zero production changes:** `AndroidWebViewBrowserEngine`, Room database, DataStore, WorkManager, Phase 1–3.1 features, `applicationId`, `namespace`, `minSdk` (`24`), `targetSdk` (`36`), signing configuration, and Gradle dependencies remain completely untouched.
+- **Strictly scoped local loopback probe:** `LocalPocLoopbackProbeServer` binds exclusively to `127.0.0.1` on an ephemeral OS port (`> 1024`) only while Stage 2 (Storage Isolation) is actively running, and shuts down in a `finally` block (clearing port authorization back to `0`). Inside `background.js`, loopback probe requests are permitted **only** when **all** of the following hold:
+  1. `resolved.resolutionKind === "trusted_tab"` (never `ambiguous_cookie_store`, never `unmapped`, never background/Service Worker `tabId < 0`), AND
+  2. URL matches exact `http://127.0.0.1:<authorizedLoopbackProbePort>/poc_probe/...` (never external hosts, never wrong ports or paths).
+  3. External `loadUrl("https://...")` remains **strictly fail-closed** when no proxy is assigned.
+- **Privacy guarantee:** Synthetic controlled test markers are classified strictly as `MATCHED_SESSION_A`, `MATCHED_SESSION_B`, `ABSENT`, or `UNEXPECTED_OTHER`—raw cookies, passwords, auth headers, and sensitive query strings are **never** logged or displayed.
+
+### 8.2 What the 12 On-Device No-Proxy Checks Verify
+
+| Stage | Check ID | What It Verifies on Physical Hardware |
+|---|---|---|
+| **1. Handshake** | `HANDSHAKE_SESSION_A` | `GeckoRuntime` initializes, built-in WebExtension connects native port, and Session A completes local `moz-extension://` handshake to `BOUND` with `tabId >= 0` (also reports observed `cookieStoreId`). |
+| **1. Handshake** | `HANDSHAKE_SESSION_B` | Session B binds independently with `tabId != Session A` and reports observed `cookieStoreId` (explicitly noting whether `cookieStoreId` is distinct or shared/generic). |
+| **1. Handshake** | `HANDSHAKE_TIMEOUT_AND_RETRY` | Unfulfilled handshake transitions to `TIMED_OUT`, refuses external `https://example.invalid/` navigation fail-closed, and recovers cleanly to `BOUND` on `retrySessionHandshake()`. |
+| **1. Handshake** | `DUPLICATE_TAB_REJECTION` | Loading Session B's valid handshake nonce inside Session A's live `GeckoSession` triggers real `background.js` `session_handshake_conflict` rejection without overwriting Session A's `tabId`, then Session B re-binds cleanly on retry. |
+| **2. Storage** | `STORAGE_SET_AND_ISOLATE` | Writes distinct synthetic markers (HTTP `Set-Cookie` + `localStorage`) via `127.0.0.1` in Session A (`ample_poc_session_a`) and Session B (`ample_poc_session_b`) and verifies A reads only A and B reads only B (values redacted). |
+| **2. Storage** | `STORAGE_CLEAR_A_PRESERVES_B` | Calls `clearSessionStorage(SESSION_A)` (`clearDataForSessionContext`) and verifies Session A becomes `ABSENT` (both cookie & `localStorage`) while Session B remains `MATCHED_SESSION_B`. |
+| **2. Storage** | `STORAGE_CLOSE_REOPEN_PERSISTENCE` | Closes both sessions, reopens both, verifies fresh handshakes bind with distinct `tabId`s, Session A stays `ABSENT`, and Session B persists `MATCHED_SESSION_B`. |
+| **3. Lifecycle** | `LIFECYCLE_CREATE_DESTROY_REOPEN` | Closing Session A unbinds only Session A while Session B stays `BOUND` undisturbed; reopening Session A re-binds cleanly with a distinct `tabId`. |
+| **3. Lifecycle** | `FAIL_CLOSED_NO_PROXY_BLOCK` | External `https://example.invalid/` navigation with no assigned proxy is refused fail-closed (`preflight_fail_closed_blocked`, zero direct connection). |
+| **3. Lifecycle** | `INVALID_EXPIRED_NONCE_REJECTION` | Loading an unregistered/expired nonce on `handshake.html` triggers real `session_handshake_rejected`, transitions session to `FAILED` (blocking external nav), and recovers on retry. |
+| **3. Lifecycle** | `ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD` | `disconnect_port_for_test` triggers real `nativePort.disconnect()` → `PortDelegate.onDisconnect`, invalidating Session A & B bindings and refusing both new `loadUrl()` and `reload()` fail-closed. |
+| **3. Lifecycle** | `ROUTER_RECONNECT_RECOVERY` | After the native port automatically reconnects, both Session A and Session B re-handshake cleanly back to `BOUND` with distinct `tabId`s. |
+
+### 8.3 Actual Executed Automated Test & Build Results (Phase 4B.2)
+
+> **Honest Scope Reminder:** Automated JS (`node:test`) and Android JVM/Robolectric tests do **not** execute native GeckoView (`libxul.so`) on Redmi Note 14 hardware. They verify the real JavaScript router logic, real local `127.0.0.1` loopback HTTP probe server, and Kotlin runner/engine state transitions only. Actual GeckoView 143 runtime behavior on Android 16 / HyperOS must be verified by running the in-app checklist on the physical phone.
+
+1. **JavaScript WebExtension Router Tests (`node --test app/src/test/js/experimental_gecko_proxy_ext/background.test.mjs`)**
+   - **Result:** **PASS** — **21/21 passed, 0 failed, 0 skipped** (`260.38 ms`, exit code `0`, Node.js `v22.24.0`).
+   - Includes all 18 Phase 4B.1.2 / 4B.1.3 tests plus 3 new Phase 4B.2 tests:
+     - **Test 19:** `set_local_loopback_probe_port` allows ONLY bound `trusted_tab` requests to exact `http://127.0.0.1:<port>/poc_probe/...`; blocks external hosts, wrong ports, wrong paths, unmapped tabs, background requests, and `ambiguous_cookie_store` requests; redacts query strings in telemetry; revokes immediately when cleared (`port = 0`).
+     - **Test 20:** `disconnect_port_for_test` invokes `nativePort.disconnect()`, immediately clears all tab bindings, routes, and loopback port authorization (fail-closed on both external & loopback), and schedules reconnect via `connectNative()`.
+     - **Test 21:** Unregistered/expired handshake nonce is rejected with `session_handshake_rejected` (`nonce_mismatch`) and cannot bind or alter an active session.
+
+2. **Android Unit & Robolectric Tests (`./gradlew :app:testDebugUnitTest`)**
+   - **Result:** **PASS** (`BUILD SUCCESSFUL in 1m 10s`, exit code `0`).
+   - **Total:** **69/69 passed, 0 failed, 0 errors, 0 skipped** across 14 suites:
+     - **Production Phase 1–3.1 suites:** **43/43 passed** (unchanged, zero regressions).
+     - **Experimental Phase 4B–4B.2 suites:** **26/26 passed**:
+       - `com.example.experimental.geckoview.ExperimentalProxyRoutingPolicyTest`: 13/13
+       - `com.example.experimental.geckoview.GeckoViewPocEngineLifecycleTest`: 8/8
+       - `com.example.experimental.geckoview.NoProxyVerificationSuiteTest`: **5/5** *(loopback URL validator, real `127.0.0.1` `LocalPocLoopbackProbeServer` classification & redaction, full 12-check pass path + reset, cross-session storage leak failure detection, and disconnected port failure explanation)*.
+
+3. **Debug APK Build (`./gradlew :app:assembleDebug`)**
+   - **Result:** **PASS** (`BUILD SUCCESSFUL in 24s`, exit code `0`).
+   - **Output Artifact:** `app/build/outputs/apk/debug/app-debug.apk`
+   - **Exact Measured Size:** **`717,563,886 bytes`** (**684.32 MiB** universal 4-ABI debug APK).
+
+### 8.4 Step-by-Step Testing Guide for Redmi Note 14 (`24117RN76G`, Android 16 / HyperOS) — Non-Technical
+
+No proxy server, no VPN, and no internet connection are required for these checks.
+
+1. **Install the Debug APK on your Redmi Note 14 (`24117RN76G`):**
+   - Copy `app-debug.apk` to your phone (via USB cable or local file transfer) and tap it in **Files**.
+   - If HyperOS asks *"Install unknown apps"*, tap **Settings → Allow from this source**, then tap **Install**.
+   - *(Tip: If an older debug build of Ample AutoPilot is installed with a different signature, uninstall the old one first.)*
+2. **Open the Experimental Verification Lab:**
+   - Launch **Ample AutoPilot**.
+   - Tap the **Settings** tab at the bottom.
+   - Scroll to **Experimental Labs (Phase 4B PoC)** and tap **Open Lab**.
+   - Confirm you see the red/amber warning box labeled **`NO-PROXY LOCAL VERIFICATION ONLY`** and your device line showing **`24117RN76G · Android 16 (API 36)`**.
+3. **Run All 12 Checks Automatically (One Tap):**
+   - Tap the blue **`Run All 12 No-Proxy Checks`** button.
+   - Keep the screen awake for about 15–25 seconds while the app automatically runs **Stage 1 (Handshake)**, **Stage 2 (Local Storage Isolation)**, and **Stage 3 (Lifecycle & Fail-Closed)**.
+   - You can also run each stage individually (**`1. Handshake`**, **`2. Storage`**, **`3. Lifecycle`**) or tap **`Reset`** to clear results and re-run.
+4. **Verify What You Should See:**
+   - Top counter should show **`12 PASS`**, **`0 FAIL`**, **`0 NOT TESTED`**.
+   - Check the **`Observed:`** line on Check 1 & Check 2 and note down:
+     - Session A `tabId` and Session B `tabId` (they must be two different numbers).
+     - Observed `cookieStoreId` values (whether GeckoView 143 on HyperOS reports distinct IDs or identical/generic IDs).
+   - Check the **Memory Snapshot** line in the card above (`PSS` MB and `JVM Heap` MB) and note if the app stayed responsive with no freezes or crashes.
+5. **Optional Backgrounding Check (HyperOS Battery Stability):**
+   - Press the Home button on your Redmi Note 14, wait **2 minutes**, and reopen **Ample AutoPilot**.
+   - Tap **`1. Handshake`** or **`3. Lifecycle`** again to confirm HyperOS did not break the GeckoView WebExtension port while backgrounded.
+6. **If Any Check Shows `FAIL`:**
+   - Read the red **`Failure:`** line right under that check and take a screenshot (no cookies or passwords are ever shown on screen).
 
 ---
 
-## 9. Overall Audit Recommendation: **CONDITIONAL GO**
+## 9. Tests Still Requiring Live HTTP/HTTPS & SOCKS5 Proxies (NOT Verified by Phase 4B.2)
 
-- **Verdict:** **CONDITIONAL GO** — Phase 4B.1.3 closes the `globalFailClosedForUnmapped === false` bypass for ambiguous/collided `cookieStoreId` requests in both the real WebExtension router and the Kotlin policy layer, making the PoC source hardened and ready for physical-device verification once reviewed.
-- **Do NOT proceed to Phase 4C yet.** Full GO for Phase 4C remains gated on:
-  1. **Passing Physical-Device Verification:** All 7 tests in Section 8 pass on physical hardware with live HTTP and RFC 1929 SOCKS5 proxies and packet capture.
-  2. **Explicit Approval to Raise `minSdk` from `24` to `26`:** Required so production can use a currently supported, security-patched GeckoView release (`162+`) instead of EOL GeckoView `143`.
-  3. **Explicit Approval of Packaging & Footprint Strategy:** Build and measure an Android App Bundle (`.aab`) or single-ABI split before production sign-off rather than shipping the `684.18 MiB` universal debug APK.
+Phase 4B.2 verifies local runtime mechanics only. The following critical tests **remain UNVERIFIED** and **MUST** pass with two live proxy servers (**Proxy A**: authenticated HTTP/HTTPS; **Proxy B**: authenticated RFC 1929 SOCKS5) plus packet capture before Phase 4C can be approved:
+
+1. **Simultaneous Dual-Proxy Distinct Exit IP Routing:** Session A → Proxy A and Session B → Proxy B concurrently (`https://api.ipify.org?format=json` + multi-subresource pages), confirmed via both proxy server logs and distinct returned exit IPs with zero cross-routing.
+2. **Real Proxy Authentication (`407` HTTP/HTTPS & RFC 1929 SOCKS5):** Both valid credentials and wrong-credential failure recovery (clean fail-closed cancellation after 2 attempts without credential leakage to origin servers).
+3. **Live Proxy Outage Fail-Closed Verification (Packet Capture):** Shut down Proxy A while Proxy B stays live; confirm via router/PCAP that **zero** direct packets leave the phone for the destination host while Session B continues uninterrupted.
+4. **SOCKS5 Remote DNS Leak Verification (PCAP):** Capture local DNS traffic during SOCKS5 navigation with `remoteDns = ON` to confirm zero local ISP DNS queries leak.
+5. **WebRTC ICE Leak Containment (Debug vs. Release Behavior):** Test WebRTC ICE candidates on device, explicitly checking release-build behavior where GeckoView ignores `configFilePath`.
+6. **Live Service Worker / Background Request (`tabId == -1`) Proxy Behavior:** Load a real HTTPS Service Worker page and verify actual GeckoView 143 `cookieStoreId` and fail-closed blocking under live proxied traffic.
+
+---
+
+## 10. Overall Audit Recommendation: **CONDITIONAL GO**
+
+- **Verdict:** **CONDITIONAL GO** (unchanged) — Phase 4B.2 equips the hardened Phase 4B.1.3 PoC with a safe, privacy-preserving, one-tap no-proxy physical-device verification suite for **Redmi Note 14 (`24117RN76G`, Android 16 / HyperOS)** without modifying any production browser or storage code.
+- **Do NOT proceed to Phase 4C yet.** Full GO for Phase 4C remains strictly gated on:
+  1. **Passing Phase 4B.2 No-Proxy Verification** on physical Redmi Note 14 hardware (all 12 local checks + 2-minute HyperOS backgrounding check).
+  2. **Passing All 6 Live-Proxy Tests in Section 9** on physical hardware with live HTTP/HTTPS and RFC 1929 SOCKS5 proxies and packet capture.
+  3. **Explicit Approval to Raise `minSdk` from `24` to `26`:** Required so production can use a currently supported, security-patched GeckoView release (`162+`) instead of EOL GeckoView `143`.
+  4. **Explicit Approval of Packaging & Footprint Strategy:** Build and measure an Android App Bundle (`.aab`) or per-ABI split before production sign-off rather than shipping the `684.32 MiB` universal debug APK.
 - **If any gate fails or is declined:** Switch to **NO-GO on GeckoView** and keep the production WebView engine intact.
+

@@ -337,6 +337,31 @@ object ExperimentalProxyRoutingPolicy {
             put("sessionId", slot.sessionId)
         }
 
+    fun buildSetLoopbackProbePortPayload(port: Int): JSONObject =
+        JSONObject().apply {
+            put("command", "set_local_loopback_probe_port")
+            put("port", if (port in 1025..65535) port else 0)
+        }
+
+    fun buildDisconnectPortForTestPayload(reconnectAfterMs: Long): JSONObject =
+        JSONObject().apply {
+            put("command", "disconnect_port_for_test")
+            put("reconnectAfterMs", reconnectAfterMs.coerceIn(0L, 10_000L))
+        }
+
+    fun isAuthorizedLocalLoopbackProbeUrl(rawUrl: String, authorizedPort: Int): Boolean {
+        if (authorizedPort !in 1025..65535) return false
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            val uri = URI(trimmed)
+            uri.scheme.equals("http", ignoreCase = true) &&
+                uri.host == "127.0.0.1" &&
+                uri.port == authorizedPort &&
+                uri.rawPath?.startsWith("/poc_probe/") == true
+        }.getOrDefault(false)
+    }
+
     fun buildGeckoConfigYaml(disableWebRtcCompletely: Boolean = false): String = buildString {
         appendLine("# Ample AutoPilot Phase 4B.1 GeckoView PoC Debug Runtime Preferences")
         appendLine("# Note: GeckoView configFilePath is honored on debuggable builds only.")

@@ -27,6 +27,10 @@ function createBackgroundHarness() {
   let proxyOnRequestListener = null;
   let onAuthRequiredListener = null;
 
+  let connectNativeCalls = 0;
+  let portDisconnectCalls = 0;
+  const pendingTimers = [];
+
   const nativePort = {
     onMessage: {
       addListener(fn) {
@@ -40,12 +44,16 @@ function createBackgroundHarness() {
     },
     postMessage(msg) {
       telemetry.push(msg);
+    },
+    disconnect() {
+      portDisconnectCalls += 1;
     }
   };
 
   const browser = {
     runtime: {
       connectNative() {
+        connectNativeCalls += 1;
         return nativePort;
       },
       getURL(resourcePath) {
@@ -103,12 +111,28 @@ function createBackgroundHarness() {
     String,
     Number,
     Boolean,
-    Promise
+    Promise,
+    setTimeout(fn, delayMs) {
+      pendingTimers.push({ fn, delayMs });
+      return pendingTimers.length;
+    }
   });
   vm.runInContext(BACKGROUND_JS_SOURCE, context, { filename: BACKGROUND_JS_PATH });
 
   return {
     telemetry,
+    getConnectNativeCalls() {
+      return connectNativeCalls;
+    },
+    getPortDisconnectCalls() {
+      return portDisconnectCalls;
+    },
+    runPendingTimers() {
+      const copy = pendingTimers.splice(0, pendingTimers.length);
+      for (const timer of copy) {
+        timer.fn();
+      }
+    },
     clearTelemetry() {
       telemetry.length = 0;
     },
@@ -898,4 +922,189 @@ test("18. [4B.1.3] Ambiguous-store block telemetry distinguishes collision reaso
     assert.ok(!serialized.includes("?"));
   }
 });
+
+test("19. [4B.2] set_local_loopback_probe_port allows ONLY bound trusted_tab requests to 127.0.0.1:<port>/poc_probe/ and never weakens external or ambiguous fail-closed", async () => {
+  const h = createBackgroundHarness();
+
+  // Bind Session A (tabId=11) with NO active proxy (fail-closed)
+  h.sendNativeCommand({
+    command: "register_handshake",
+    sessionId: "session_a",
+    contextId: "ample_poc_session_a",
+    nonce: "n_loop_a"
+  });
+  await h.sendHandshake({
+    sessionId: "session_a",
+    nonce: "n_loop_a",
+    tabId: 11,
+    cookieStoreId: "store-shared"
+  });
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { enabled: false, failClosed: true, observedCookieStoreId: "store-shared" }),
+      makeRoute("session_b", { enabled: false, failClosed: true, observedCookieStoreId: "store-shared" })
+    ]
+  });
+
+  // Authorize ephemeral loopback probe port 45123
+  h.sendNativeCommand({ command: "set_local_loopback_probe_port", port: 45123 });
+
+  // 1) Bound trusted_tab hitting exact 127.0.0.1:45123/poc_probe/set -> allowed locally
+  const probeUrl = "http://127.0.0.1:45123/poc_probe/set?probe=set_a&marker=secret_marker";
+  assert.deepEqual(
+    h.onBeforeRequest({ url: probeUrl, tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    {}
+  );
+  assert.deepEqual(
+    h.proxyOnRequest({ url: probeUrl, tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    { type: "direct" }
+  );
+  // Telemetry must redact query string on loopback probe too
+  const probeTelemetry = h.telemetry.find((e) => e.type === "local_loopback_probe_allowed");
+  assert.ok(probeTelemetry);
+  assert.equal(probeTelemetry.url, "http://127.0.0.1:45123/poc_probe/set?[REDACTED]");
+  assert.ok(!JSON.stringify(probeTelemetry).includes("secret_marker"));
+
+  // 2) External HTTPS host on the same bound tab WITHOUT proxy -> STILL blocked fail-closed
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com/", tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.proxyOnRequest({ url: "https://example.com/", tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    { type: "http", host: "127.0.0.1", port: 1 }
+  );
+
+  // 3) Wrong loopback port or wrong path -> STILL blocked fail-closed
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "http://127.0.0.1:45124/poc_probe/read", tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "http://127.0.0.1:45123/other/path", tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    { cancel: true }
+  );
+
+  // 4) Unmapped tab or ambiguous collided cookieStoreId hitting the exact loopback probe URL -> STILL blocked fail-closed!
+  assert.deepEqual(
+    h.onBeforeRequest({ url: probeUrl, tabId: 999, cookieStoreId: "store-shared", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.proxyOnRequest({ url: probeUrl, tabId: -1, cookieStoreId: "store-shared", type: "xmlhttprequest" }),
+    { type: "http", host: "127.0.0.1", port: 1 }
+  );
+
+  // 5) Clearing port (port=0) immediately revokes loopback probe exemption
+  h.sendNativeCommand({ command: "set_local_loopback_probe_port", port: 0 });
+  assert.deepEqual(
+    h.onBeforeRequest({ url: probeUrl, tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.proxyOnRequest({ url: probeUrl, tabId: 11, cookieStoreId: "store-shared", type: "main_frame" }),
+    { type: "http", host: "127.0.0.1", port: 1 }
+  );
+});
+
+test("20. [4B.2] disconnect_port_for_test invokes port.disconnect(), clears all bindings & loopback port fail-closed, and reconnects on timer", async () => {
+  const h = createBackgroundHarness();
+  assert.equal(h.getConnectNativeCalls(), 1);
+
+  h.sendNativeCommand({
+    command: "register_handshake",
+    sessionId: "session_a",
+    contextId: "ample_poc_session_a",
+    nonce: "n_disc_a"
+  });
+  await h.sendHandshake({
+    sessionId: "session_a",
+    nonce: "n_disc_a",
+    tabId: 11,
+    cookieStoreId: "firefox-container-1"
+  });
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [makeRoute("session_a", { observedCookieStoreId: "firefox-container-1" })]
+  });
+  h.sendNativeCommand({ command: "set_local_loopback_probe_port", port: 45123 });
+
+  // Trigger simulated router disconnect with reconnectAfterMs=1500
+  h.sendNativeCommand({ command: "disconnect_port_for_test", reconnectAfterMs: 1500 });
+  assert.equal(h.getPortDisconnectCalls(), 1);
+
+  // Immediately after disconnect: tab binding AND loopback port are cleared -> both external & loopback fail closed
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com/", tabId: 11, cookieStoreId: "firefox-container-1", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "http://127.0.0.1:45123/poc_probe/read", tabId: 11, cookieStoreId: "firefox-container-1", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.proxyOnRequest({ url: "https://example.com/", tabId: 11, cookieStoreId: "firefox-container-1", type: "main_frame" }),
+    { type: "http", host: "127.0.0.1", port: 1 }
+  );
+
+  // Scheduled timer reconnects native port cleanly
+  h.runPendingTimers();
+  assert.equal(h.getConnectNativeCalls(), 2);
+});
+
+test("21. [4B.2] Unregistered / expired handshake nonce is rejected and cannot bind or overwrite an active session", async () => {
+  const h = createBackgroundHarness();
+
+  // Bind Session A cleanly
+  h.sendNativeCommand({
+    command: "register_handshake",
+    sessionId: "session_a",
+    contextId: "ample_poc_session_a",
+    nonce: "n_valid_a"
+  });
+  const okA = await h.sendHandshake({
+    sessionId: "session_a",
+    nonce: "n_valid_a",
+    tabId: 11,
+    cookieStoreId: "firefox-container-1"
+  });
+  assert.equal(okA.ok, true);
+
+  // Send unregistered / expired nonce for Session B
+  const badRes = await h.sendHandshake({
+    sessionId: "session_b",
+    nonce: "expired_invalid_nonce_12345",
+    tabId: 22,
+    cookieStoreId: "firefox-container-2"
+  });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.reason, "nonce_mismatch");
+
+  const rejectEvent = h.telemetry.find(
+    (e) => e.type === "session_handshake_rejected" && e.sessionId === "session_b"
+  );
+  assert.ok(rejectEvent, "expected session_handshake_rejected telemetry event");
+
+  // Session B tabId=22 remains unbound (blocked fail-closed), while Session A tabId=11 remains intact
+  h.sendNativeCommand({
+    command: "sync_routes",
+    globalFailClosedForUnmapped: true,
+    routes: [
+      makeRoute("session_a", { observedCookieStoreId: "firefox-container-1" }),
+      makeRoute("session_b", { observedCookieStoreId: "firefox-container-2" })
+    ]
+  });
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com/", tabId: 22, cookieStoreId: "firefox-default", type: "main_frame" }),
+    { cancel: true }
+  );
+  assert.deepEqual(
+    h.onBeforeRequest({ url: "https://example.com/", tabId: 11, cookieStoreId: "firefox-container-1", type: "main_frame" }),
+    {}
+  );
+});
+
 

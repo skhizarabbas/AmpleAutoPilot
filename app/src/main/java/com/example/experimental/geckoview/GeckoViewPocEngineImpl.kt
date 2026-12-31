@@ -349,6 +349,7 @@ class GeckoViewPocEngineImpl internal constructor(
     override val telemetryEvents: StateFlow<List<ExperimentalProxyTelemetryEvent>> = _telemetryEvents.asStateFlow()
 
     private var handshakeBaseUrl: String? = null
+    private var authorizedLoopbackProbePort: Int = 0
     private val pendingHandshakeNonces = mutableMapOf<ExperimentalSessionSlot, String>()
     private val pendingHandshakeCancels = mutableMapOf<ExperimentalSessionSlot, () -> Unit>()
 
@@ -593,15 +594,20 @@ class GeckoViewPocEngineImpl internal constructor(
         }
     }
 
-    private fun scheduleHandshakeTimeout(slot: ExperimentalSessionSlot, expectedNonce: String) {
+    private fun scheduleHandshakeTimeout(
+        slot: ExperimentalSessionSlot,
+        expectedNonce: String,
+        overrideTimeoutMs: Long = handshakeTimeoutMs
+    ) {
         cancelHandshakeTimer(slot)
-        val cancelFn = timeoutScheduler.schedule(handshakeTimeoutMs) {
+        val effectiveTimeoutMs = overrideTimeoutMs.coerceAtLeast(1L)
+        val cancelFn = timeoutScheduler.schedule(effectiveTimeoutMs) {
             if (pendingHandshakeNonces[slot] == expectedNonce &&
                 _sessions.value[slot]?.handshakeState != ExperimentalHandshakeState.BOUND
             ) {
                 pendingHandshakeNonces.remove(slot)
                 pendingHandshakeCancels.remove(slot)
-                val msg = "${slot.displayName} handshake timed out after ${handshakeTimeoutMs}ms — external navigation blocked (fail-closed)."
+                val msg = "${slot.displayName} handshake timed out after ${effectiveTimeoutMs}ms — external navigation blocked (fail-closed)."
                 updateSession(slot) {
                     it.copy(
                         handshakeState = ExperimentalHandshakeState.TIMED_OUT,
@@ -629,7 +635,11 @@ class GeckoViewPocEngineImpl internal constructor(
         pendingHandshakeCancels.remove(slot)?.invoke()
     }
 
-    private fun failHandshake(slot: ExperimentalSessionSlot, reason: String): Result<Unit> {
+    private fun failHandshake(
+        slot: ExperimentalSessionSlot,
+        reason: String,
+        eventType: String = "session_handshake_failed"
+    ): Result<Unit> {
         cancelHandshakeTimer(slot)
         pendingHandshakeNonces.remove(slot)
         val sanitizedReason = sanitizeDetail(reason)
@@ -645,7 +655,7 @@ class GeckoViewPocEngineImpl internal constructor(
         recordTelemetry(
             ExperimentalProxyTelemetryEvent(
                 timestampMillis = clockMillis(),
-                type = "session_handshake_failed",
+                type = eventType,
                 sessionId = slot.sessionId,
                 proxySummary = "BLOCKED",
                 detail = sanitizedReason
@@ -655,6 +665,7 @@ class GeckoViewPocEngineImpl internal constructor(
     }
 
     private fun handleRouterDisconnected() {
+        authorizedLoopbackProbePort = 0
         // Cancel pending handshakes, best-effort stop active loads, and invalidate session bindings
         // so zero new external requests can escape while router is disconnected.
         ExperimentalSessionSlot.entries.forEach { slot ->
@@ -880,7 +891,156 @@ class GeckoViewPocEngineImpl internal constructor(
     override fun getLiveGeckoSession(slot: ExperimentalSessionSlot): GeckoSession? =
         backend.getLiveSession(slot)
 
+    override fun setAuthorizedLoopbackProbePort(port: Int): Boolean {
+        val sanitizedPort = if (port in 1025..65535) port else 0
+        authorizedLoopbackProbePort = sanitizedPort
+        if (!_runtimeDiagnostics.value.nativePortConnected) {
+            return sanitizedPort == 0
+        }
+        return backend.postPortCommand(
+            ExperimentalProxyRoutingPolicy.buildSetLoopbackProbePortPayload(sanitizedPort)
+        )
+    }
+
+    override fun loadLocalLoopbackProbeUri(
+        slot: ExperimentalSessionSlot,
+        uri: String
+    ): Result<Unit> {
+        val diag = _runtimeDiagnostics.value
+        val sessionState = _sessions.value[slot]
+            ?: return Result.failure(IllegalStateException("Unknown session slot."))
+        if (!diag.nativePortConnected) {
+            return Result.failure(IllegalStateException("Fail-closed: WebExtension router port is disconnected."))
+        }
+        if (!sessionState.isOpen ||
+            sessionState.handshakeState != ExperimentalHandshakeState.BOUND ||
+            sessionState.boundTabId == null
+        ) {
+            return Result.failure(
+                IllegalStateException("Fail-closed: ${slot.displayName} is not bound (${sessionState.handshakeState.label}).")
+            )
+        }
+        if (!ExperimentalProxyRoutingPolicy.isAuthorizedLocalLoopbackProbeUrl(uri, authorizedLoopbackProbePort)) {
+            return Result.failure(
+                IllegalStateException("Fail-closed: URI is not an authorized 127.0.0.1:$authorizedLoopbackProbePort/poc_probe/ endpoint.")
+            )
+        }
+        return backend.loadUri(slot, uri)
+    }
+
+    override fun probeHandshakeTimeout(
+        slot: ExperimentalSessionSlot,
+        timeoutMs: Long
+    ): Result<Unit> {
+        val diag = _runtimeDiagnostics.value
+        val sessionState = _sessions.value[slot]
+            ?: return Result.failure(IllegalStateException("Unknown session slot."))
+        if (!diag.nativePortConnected) {
+            return Result.failure(IllegalStateException("Router port must be connected before timeout probe."))
+        }
+        if (!sessionState.isOpen) {
+            return Result.failure(IllegalStateException("${slot.displayName} must be open before timeout probe."))
+        }
+        cancelHandshakeTimer(slot)
+        val probeNonce = nonceGenerator(slot)
+        pendingHandshakeNonces[slot] = probeNonce
+        updateSession(slot) {
+            it.copy(
+                handshakeState = ExperimentalHandshakeState.PENDING,
+                handshakeError = null,
+                boundTabId = null,
+                observedCookieStoreId = ""
+            )
+        }
+        val registered = backend.postPortCommand(
+            ExperimentalProxyRoutingPolicy.buildRegisterHandshakePayload(slot, probeNonce)
+        )
+        if (!registered) {
+            return failHandshake(slot, "Failed to register timeout-probe nonce with WebExtension.")
+        }
+        // Intentionally load about:blank instead of handshake.html so real timeout scheduler fires TIMED_OUT
+        scheduleHandshakeTimeout(slot, probeNonce, overrideTimeoutMs = timeoutMs.coerceIn(50L, handshakeTimeoutMs))
+        backend.loadUri(slot, "about:blank")
+        return Result.success(Unit)
+    }
+
+    override fun probeDuplicateTabOwnership(
+        targetSlot: ExperimentalSessionSlot,
+        carrierSlot: ExperimentalSessionSlot
+    ): Result<Unit> {
+        if (targetSlot == carrierSlot) {
+            return Result.failure(IllegalArgumentException("Target and carrier slots must be distinct."))
+        }
+        val diag = _runtimeDiagnostics.value
+        val baseUrl = handshakeBaseUrl
+        if (!diag.nativePortConnected || baseUrl.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("Router port and handshake URL must be ready."))
+        }
+        val carrierState = _sessions.value[carrierSlot]
+        if (carrierState == null ||
+            !carrierState.isOpen ||
+            carrierState.handshakeState != ExperimentalHandshakeState.BOUND ||
+            carrierState.boundTabId == null
+        ) {
+            return Result.failure(IllegalStateException("${carrierSlot.displayName} must be BOUND before duplicate-tab probe."))
+        }
+
+        cancelHandshakeTimer(targetSlot)
+        val probeNonce = nonceGenerator(targetSlot)
+        pendingHandshakeNonces[targetSlot] = probeNonce
+        updateSession(targetSlot) {
+            it.copy(
+                handshakeState = ExperimentalHandshakeState.PENDING,
+                handshakeError = null,
+                boundTabId = null,
+                observedCookieStoreId = ""
+            )
+        }
+        val registered = backend.postPortCommand(
+            ExperimentalProxyRoutingPolicy.buildRegisterHandshakePayload(targetSlot, probeNonce)
+        )
+        if (!registered) {
+            return failHandshake(targetSlot, "Failed to register duplicate-tab probe nonce.")
+        }
+        scheduleHandshakeTimeout(targetSlot, probeNonce)
+        // Load targetSlot's handshake page INSIDE carrierSlot's bound GeckoSession so real GeckoView
+        // reports carrierSlot's sender.tab.id and background.js must reject with session_handshake_conflict
+        val conflictUri = ExperimentalProxyRoutingPolicy.buildHandshakeUri(baseUrl, targetSlot, probeNonce)
+        return backend.loadUri(carrierSlot, conflictUri)
+    }
+
+    override fun probeInvalidHandshakeNonce(slot: ExperimentalSessionSlot): Result<Unit> {
+        val diag = _runtimeDiagnostics.value
+        val baseUrl = handshakeBaseUrl
+        if (!diag.nativePortConnected || baseUrl.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("Router port and handshake URL must be ready."))
+        }
+        val state = _sessions.value[slot]
+        if (state == null || !state.isOpen) {
+            return Result.failure(IllegalStateException("${slot.displayName} must be open before invalid-nonce probe."))
+        }
+        // Intentionally do NOT register this nonce via register_handshake so real background.js rejects it
+        val invalidNonce = "expired_invalid_nonce_${clockMillis()}"
+        val invalidUri = ExperimentalProxyRoutingPolicy.buildHandshakeUri(baseUrl, slot, invalidNonce)
+        return backend.loadUri(slot, invalidUri)
+    }
+
+    override fun triggerSimulatedRouterDisconnect(reconnectAfterMs: Long): Result<Unit> {
+        if (!_runtimeDiagnostics.value.nativePortConnected) {
+            return Result.failure(IllegalStateException("Router port is already disconnected."))
+        }
+        val sent = backend.postPortCommand(
+            ExperimentalProxyRoutingPolicy.buildDisconnectPortForTestPayload(reconnectAfterMs)
+        )
+        return if (sent) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException("Failed to post disconnect_port_for_test to WebExtension."))
+        }
+    }
+
     override fun shutdown() {
+        setAuthorizedLoopbackProbePort(0)
         ExperimentalSessionSlot.entries.forEach { slot ->
             closeSession(slot)
         }
@@ -967,7 +1127,11 @@ class GeckoViewPocEngineImpl internal constructor(
             "session_handshake_rejected", "session_handshake_conflict" -> {
                 val slot = ExperimentalSessionSlot.fromSessionId(sessionId)
                 if (slot != null) {
-                    failHandshake(slot, redactedDetail.ifBlank { "Handshake rejected by router ($type)." })
+                    failHandshake(
+                        slot = slot,
+                        reason = redactedDetail.ifBlank { "Handshake rejected by router ($type)." },
+                        eventType = type
+                    )
                     return
                 }
             }

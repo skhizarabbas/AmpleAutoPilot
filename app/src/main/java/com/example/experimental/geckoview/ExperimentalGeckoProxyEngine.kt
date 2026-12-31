@@ -26,5 +26,17 @@ interface ExperimentalGeckoProxyEngine {
     fun clearTelemetry()
     fun refreshMemoryMetrics()
     fun getLiveGeckoSession(slot: ExperimentalSessionSlot): GeckoSession?
+
+    // Phase 4B.2 experimental no-proxy device verification hooks (never used in production)
+    fun setAuthorizedLoopbackProbePort(port: Int): Boolean
+    fun loadLocalLoopbackProbeUri(slot: ExperimentalSessionSlot, uri: String): Result<Unit>
+    fun probeHandshakeTimeout(slot: ExperimentalSessionSlot, timeoutMs: Long = 250L): Result<Unit>
+    fun probeDuplicateTabOwnership(
+        targetSlot: ExperimentalSessionSlot,
+        carrierSlot: ExperimentalSessionSlot
+    ): Result<Unit>
+    fun probeInvalidHandshakeNonce(slot: ExperimentalSessionSlot): Result<Unit>
+    fun triggerSimulatedRouterDisconnect(reconnectAfterMs: Long = 1_500L): Result<Unit>
+
     fun shutdown()
 }
