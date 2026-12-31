@@ -55,6 +55,17 @@ android {
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
     }
+    create("debugArm64") {
+      // Dedicated ARM64-only debug build for physical arm64-v8a devices (e.g., Redmi Note 14).
+      // Inherits debug signingConfig, isDebuggable=true, and identical app identity without
+      // modifying the universal debug or release configurations.
+      initWith(getByName("debug"))
+      matchingFallbacks += listOf("debug")
+      ndk {
+        abiFilters.clear()
+        abiFilters += "arm64-v8a"
+      }
+    }
   }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
