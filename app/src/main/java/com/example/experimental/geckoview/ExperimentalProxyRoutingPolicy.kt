@@ -2,20 +2,34 @@ package com.example.experimental.geckoview
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
+import java.net.URLEncoder
 
 /**
- * Pure, deterministic routing, validation, authentication-challenge, and fail-closed policy engine
- * for the Phase 4B GeckoView PoC.
+ * Pure, deterministic routing, validation, handshake payload, auth-challenge, fail-closed,
+ * and URL/credential redaction policy engine for the Phase 4B.1 GeckoView PoC.
  *
- * Mirrors the exact routing and security invariants executed inside
- * `assets/experimental_gecko_proxy_ext/background.js`, allowing thorough JVM unit testing
- * without claiming that JVM unit tests prove real device network isolation.
+ * Mirrors the exact invariants enforced inside `assets/experimental_gecko_proxy_ext/background.js`.
+ * Unit tests exercising this class verify Kotlin policy logic only—they do NOT prove live
+ * GeckoView network isolation on physical hardware.
  */
 object ExperimentalProxyRoutingPolicy {
 
     const val MAX_AUTH_ATTEMPTS_PER_REQUEST = 2
+    const val DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000L
     const val FAIL_CLOSED_BLACKHOLE_HOST = "127.0.0.1"
     const val FAIL_CLOSED_BLACKHOLE_PORT = 1
+
+    private val GENERIC_COOKIE_STORE_IDS = setOf(
+        "",
+        "firefox-default",
+        "firefox-private"
+    )
+
+    private val AUTH_HEADER_REGEX = Regex(
+        pattern = "(?i)(proxy-authorization|authorization)\\s*[:=]\\s*[^\\r\\n,;]+",
+        option = RegexOption.IGNORE_CASE
+    )
 
     sealed interface RouteResolution {
         data class Proxied(
@@ -36,6 +50,7 @@ object ExperimentalProxyRoutingPolicy {
         data class FailClosedBlocked(
             val sessionId: String?,
             val matchedBy: String,
+            val isBackgroundRequest: Boolean,
             val reason: String
         ) : RouteResolution
     }
@@ -45,6 +60,9 @@ object ExperimentalProxyRoutingPolicy {
         data object IgnoreOriginAuth : AuthDecision
         data class Cancel(val reason: String) : AuthDecision
     }
+
+    fun isGenericCookieStoreId(cookieStoreId: String?): Boolean =
+        cookieStoreId.isNullOrBlank() || GENERIC_COOKIE_STORE_IDS.contains(cookieStoreId.trim())
 
     fun validateProxyConfig(config: ExperimentalProxyConfig): ExperimentalValidationResult {
         if (!config.enabled) {
@@ -73,35 +91,33 @@ object ExperimentalProxyRoutingPolicy {
         val lower = trimmed.lowercase()
         return when {
             lower.startsWith("https://") || lower.startsWith("http://") -> trimmed
-            lower.contains("://") -> null // Disallow file://, content://, javascript:, etc.
+            lower.contains("://") -> null // Disallow file://, content://, javascript:, data:, etc.
             else -> "https://$trimmed"
         }
     }
 
+    /**
+     * Resolves a request strictly by exact trusted [tabId] or exact unique non-default
+     * [cookieStoreId]. Never guesses Session A or Session B and never matches generic
+     * `firefox-default` / `firefox-private` cookie stores.
+     */
     fun resolveRoute(
         tabId: Int,
         cookieStoreId: String,
         routesBySessionId: Map<String, ExperimentalProxyConfig>,
         sessionIdByTabId: Map<Int, String>,
-        sessionIdByContextId: Map<String, String>,
+        sessionIdByUniqueCookieStoreId: Map<String, String>,
         globalFailClosedForUnmapped: Boolean = true
     ): RouteResolution {
+        val isBackground = tabId < 0
         val (sessionId, matchedBy) = when {
             tabId >= 0 && sessionIdByTabId.containsKey(tabId) ->
                 sessionIdByTabId[tabId] to "tabId"
-            cookieStoreId.isNotEmpty() && sessionIdByContextId.containsKey(cookieStoreId) ->
-                sessionIdByContextId[cookieStoreId] to "cookieStoreId"
-            cookieStoreId.isNotEmpty() -> {
-                val substringMatch = sessionIdByContextId.entries.firstOrNull { (ctx, _) ->
-                    cookieStoreId.contains(ctx)
-                }
-                if (substringMatch != null) {
-                    substringMatch.value to "cookieStoreId_substring"
-                } else {
-                    null to "unmapped"
-                }
-            }
-            else -> null to "unmapped"
+            !isGenericCookieStoreId(cookieStoreId) &&
+                sessionIdByUniqueCookieStoreId.containsKey(cookieStoreId) ->
+                sessionIdByUniqueCookieStoreId[cookieStoreId] to "cookieStoreId"
+            else ->
+                null to if (isBackground) "unmapped_background" else "unmapped_tab"
         }
 
         if (sessionId == null) {
@@ -109,7 +125,12 @@ object ExperimentalProxyRoutingPolicy {
                 RouteResolution.FailClosedBlocked(
                     sessionId = null,
                     matchedBy = matchedBy,
-                    reason = "Unmapped session request blocked by fail-closed policy."
+                    isBackgroundRequest = isBackground,
+                    reason = if (isBackground) {
+                        "Background/Service Worker request (tabId=$tabId) has no unique session mapping; blocked fail-closed."
+                    } else {
+                        "Unmapped tab request (tabId=$tabId) blocked by fail-closed policy."
+                    }
                 )
             } else {
                 RouteResolution.Direct(sessionId = null, matchedBy = matchedBy)
@@ -122,6 +143,7 @@ object ExperimentalProxyRoutingPolicy {
                 RouteResolution.FailClosedBlocked(
                     sessionId = sessionId,
                     matchedBy = matchedBy,
+                    isBackgroundRequest = isBackground,
                     reason = "No proxy configuration bound for session $sessionId."
                 )
             } else {
@@ -134,6 +156,7 @@ object ExperimentalProxyRoutingPolicy {
                 RouteResolution.FailClosedBlocked(
                     sessionId = sessionId,
                     matchedBy = matchedBy,
+                    isBackgroundRequest = isBackground,
                     reason = "Proxy disabled on fail-closed session $sessionId."
                 )
             } else {
@@ -146,6 +169,7 @@ object ExperimentalProxyRoutingPolicy {
                 RouteResolution.FailClosedBlocked(
                     sessionId = sessionId,
                     matchedBy = matchedBy,
+                    isBackgroundRequest = isBackground,
                     reason = "Invalid proxy configuration on fail-closed session $sessionId."
                 )
             } else {
@@ -200,10 +224,28 @@ object ExperimentalProxyRoutingPolicy {
         )
     }
 
+    fun buildRegisterHandshakePayload(slot: ExperimentalSessionSlot, nonce: String): JSONObject =
+        JSONObject().apply {
+            put("command", "register_handshake")
+            put("sessionId", slot.sessionId)
+            put("contextId", slot.contextId)
+            put("nonce", nonce)
+        }
+
+    fun buildHandshakeUri(
+        handshakeBaseUrl: String,
+        slot: ExperimentalSessionSlot,
+        nonce: String
+    ): String {
+        val encodedNonce = URLEncoder.encode(nonce, "UTF-8")
+        val encodedSession = URLEncoder.encode(slot.sessionId, "UTF-8")
+        val separator = if (handshakeBaseUrl.contains("?")) "&" else "?"
+        return "${handshakeBaseUrl}${separator}nonce=$encodedNonce&session=$encodedSession"
+    }
+
     /**
-     * Builds the native-messaging sync payload pushed to the GeckoView built-in WebExtension.
-     * Note: Never serialize this JSON object directly into logs or ActivityLog, as it carries
-     * in-memory session proxy credentials to the private built-in WebExtension port.
+     * Builds the native-messaging sync payload pushed to the private built-in WebExtension port.
+     * Never log or serialize this JSON into telemetry or ActivityLog.
      */
     fun buildSyncRoutesPayload(
         sessions: Map<ExperimentalSessionSlot, ExperimentalSessionState>,
@@ -215,7 +257,7 @@ object ExperimentalProxyRoutingPolicy {
             val routeObj = JSONObject().apply {
                 put("sessionId", state.slot.sessionId)
                 put("contextId", state.slot.contextId)
-                put("tabId", state.boundTabId ?: -1)
+                put("observedCookieStoreId", state.observedCookieStoreId)
                 put("enabled", proxy?.enabled == true)
                 put("failClosed", proxy?.failClosed ?: true)
                 if (proxy != null && proxy.enabled) {
@@ -243,7 +285,8 @@ object ExperimentalProxyRoutingPolicy {
         }
 
     fun buildGeckoConfigYaml(disableWebRtcCompletely: Boolean = false): String = buildString {
-        appendLine("# Ample AutoPilot Phase 4B GeckoView PoC Runtime Preferences")
+        appendLine("# Ample AutoPilot Phase 4B.1 GeckoView PoC Debug Runtime Preferences")
+        appendLine("# Note: GeckoView configFilePath is honored on debuggable builds only.")
         appendLine("prefs:")
         appendLine("  network.proxy.socks_remote_dns: true")
         appendLine("  media.peerconnection.ice.proxy_only: true")
@@ -254,11 +297,59 @@ object ExperimentalProxyRoutingPolicy {
         }
     }
 
+    /**
+     * Strips sensitive query parameters, fragments, and embedded URL userinfo (`user:pass@`)
+     * before storing or rendering URLs in telemetry/diagnostics.
+     */
+    fun sanitizeUrlForTelemetry(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase() ?: return@runCatching stripQueryAndFragmentFallback(trimmed)
+            if (scheme != "http" && scheme != "https") {
+                return@runCatching "$scheme://[internal]"
+            }
+            val host = uri.host ?: return@runCatching stripQueryAndFragmentFallback(trimmed)
+            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val path = uri.rawPath.orEmpty()
+            val hasSensitiveTail = !uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()
+            val suffix = if (hasSensitiveTail) "?[REDACTED]" else ""
+            "$scheme://$host$portPart$path$suffix"
+        }.getOrElse {
+            stripQueryAndFragmentFallback(trimmed)
+        }
+    }
+
+    private fun stripQueryAndFragmentFallback(rawUrl: String): String {
+        val withoutTail = rawUrl.substringBefore('?').substringBefore('#')
+        val schemeIdx = withoutTail.indexOf("://")
+        if (schemeIdx >= 0) {
+            val afterScheme = withoutTail.substring(schemeIdx + 3)
+            val atIdx = afterScheme.indexOf('@')
+            val slashIdx = afterScheme.indexOf('/')
+            if (atIdx >= 0 && (slashIdx < 0 || atIdx < slashIdx)) {
+                return withoutTail.substring(0, schemeIdx + 3) + afterScheme.substring(atIdx + 1)
+            }
+        }
+        return withoutTail
+    }
+
+    /**
+     * Redacts proxy passwords, non-empty proxy usernames, and Authorization/Proxy-Authorization
+     * headers from diagnostic strings and telemetry details.
+     */
     fun redactSecrets(rawText: String, configs: Collection<ExperimentalProxyConfig?>): String {
-        var sanitized = rawText
+        var sanitized = AUTH_HEADER_REGEX.replace(rawText) { match ->
+            "${match.groupValues[1]}: ***REDACTED***"
+        }
         configs.filterNotNull().forEach { config ->
             if (config.password.isNotEmpty()) {
                 sanitized = sanitized.replace(config.password, "***REDACTED***")
+            }
+            val trimmedUser = config.username.trim()
+            if (trimmedUser.length >= 2) {
+                sanitized = sanitized.replace(trimmedUser, "***USER***")
             }
         }
         return sanitized

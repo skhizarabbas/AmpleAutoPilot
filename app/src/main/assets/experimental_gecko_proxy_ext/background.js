@@ -1,34 +1,87 @@
 "use strict";
 
 /**
- * Ample AutoPilot — Phase 4B Experimental GeckoView Proxy Router
+ * Ample AutoPilot — Phase 4B.1 Hardened GeckoView Proxy Router
  *
- * Isolates proxy routing per GeckoSession by correlating both:
- *  1) tabId (bound via session-scoped native handshake or tab tracking), and
- *  2) cookieStoreId (if GeckoView surfaces session contextId).
- *
- * Security invariants:
- *  - Fail-closed: never silently falls back to { type: "direct" } when failClosed is enabled.
- *  - Auth host/port verification: only supplies proxy credentials when details.isProxy === true
- *    and challenger host/port match the session's assigned proxy.
- *  - Never transmits or logs raw proxy passwords in telemetry messages.
+ * Security & Reliability Invariants:
+ *  1. Deterministic session binding via privileged moz-extension:// handshake + single-use nonce
+ *     + trusted Gecko sender.tab.id + strict cross-session conflict rejection.
+ *  2. Exact request mapping only (tabId or unique non-default cookieStoreId). Never guesses
+ *     Session A/B and never maps generic "firefox-default"/"firefox-private" cookieStoreIds.
+ *  3. Background / Service Worker requests (tabId < 0) without a unique session cookieStoreId
+ *     are explicitly classified as background/unmapped and blocked fail-closed.
+ *  4. Two-layer fail-closed: webRequest.onBeforeRequest hard-cancels unmapped/disabled/invalid
+ *     requests before socket creation; proxy.onRequest never returns { type: "direct" } when
+ *     fail-closed applies (uses closed loopback 127.0.0.1:1 blackhole as defense-in-depth).
+ *  5. Proxy authentication (407): verifies details.isProxy === true, exact host/port match,
+ *     and bounded attempt cap; never leaks credentials to origin 401 challenges.
+ *  6. Telemetry privacy: strips query strings, fragments, and URL userinfo; never emits
+ *     proxy passwords, usernames, or Authorization headers.
  */
 
 const NATIVE_APP_ID = "ample_poc_proxy_router";
 const MAX_AUTH_ATTEMPTS_PER_REQUEST = 2;
 const FAIL_CLOSED_BLACKHOLE = { type: "http", host: "127.0.0.1", port: 1 };
+const GENERIC_COOKIE_STORE_IDS = new Set([
+  "",
+  "firefox-default",
+  "firefox-private"
+]);
 
-// Maps sessionId ("session_a" | "session_b") -> route config object from Android native layer
+// Maps sessionId ("session_a" | "session_b") -> route config object
 const routesBySessionId = new Map();
-// Maps contextId ("ample_poc_session_a" | "ample_poc_session_b") -> sessionId
-const sessionIdByContextId = new Map();
-// Maps numeric Gecko tabId -> sessionId
+// Maps exact unique non-default context/cookieStoreId -> sessionId
+const sessionIdByUniqueCookieStoreId = new Map();
+// Maps trusted numeric Gecko tabId -> sessionId (strictly 1-to-1)
 const sessionIdByTabId = new Map();
+// Maps sessionId -> { nonce, contextId } awaiting handshake confirmation
+const pendingHandshakesBySessionId = new Map();
 // Tracks per-request proxy auth retry counts to prevent infinite 407 loops
 const authAttemptsByRequestId = new Map();
 
 let globalFailClosedForUnmapped = true;
 let nativePort = null;
+
+function sanitizeUrlForTelemetry(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return "";
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return `${parsed.protocol}//[internal]`;
+    }
+    const portSuffix = parsed.port ? `:${parsed.port}` : "";
+    const hasQuery = Boolean(parsed.search && parsed.search.length > 0);
+    const hasHash = Boolean(parsed.hash && parsed.hash.length > 0);
+    const suffix = hasQuery || hasHash ? "?[REDACTED]" : "";
+    return `${parsed.protocol}//${parsed.hostname}${portSuffix}${parsed.pathname}${suffix}`;
+  } catch (_ignored) {
+    // Strip query/fragment manually if URL parsing fails
+    return rawUrl.split(/[?#]/)[0];
+  }
+}
+
+function sanitizeProxySummary(route) {
+  if (!route || !route.enabled) {
+    return "NONE";
+  }
+  const authTag = route.username ? " [auth]" : "";
+  const dnsTag =
+    route.protocol === "SOCKS5" && route.remoteDns ? " [remoteDNS]" : "";
+  return `${route.protocol}://${route.host}:${route.port}${authTag}${dnsTag}`;
+}
+
+function classifyRequestOrigin(details) {
+  const tabId = typeof details.tabId === "number" ? details.tabId : -1;
+  if (tabId < 0) {
+    return "background_or_service_worker";
+  }
+  if (details.type === "main_frame") {
+    return "main_frame";
+  }
+  return `subresource(${details.type || "other"})`;
+}
 
 function connectNativePort() {
   try {
@@ -37,12 +90,22 @@ function connectNativePort() {
     nativePort.onDisconnect.addListener(() => {
       nativePort = null;
     });
+
+    let handshakeUrl = "";
+    try {
+      handshakeUrl = browser.runtime.getURL("handshake.html");
+    } catch (_ignored) {
+      handshakeUrl = "";
+    }
+
     sendTelemetry({
       type: "port_ready",
-      detail: "Native messaging port connected"
+      handshakeUrl: handshakeUrl,
+      detail: handshakeUrl
+        ? "Native messaging port connected; handshake page URL ready"
+        : "Native messaging port connected; handshakeUrl unavailable"
     });
-  } catch (err) {
-    // Keep extension alive; native host can inspect status if port never connects
+  } catch (_err) {
     nativePort = null;
   }
 }
@@ -61,17 +124,8 @@ function sendTelemetry(payload) {
       )
     );
   } catch (_ignored) {
-    // Avoid throwing inside network request listeners
+    // Never throw inside network hooks
   }
-}
-
-function sanitizeProxySummary(route) {
-  if (!route || !route.enabled) {
-    return "NONE";
-  }
-  const authTag = route.username ? " [auth]" : "";
-  const dnsTag = route.protocol === "SOCKS5" && route.remoteDns ? " [remoteDNS]" : "";
-  return `${route.protocol}://${route.host}:${route.port}${authTag}${dnsTag}`;
 }
 
 function applyWebRtcPrivacyPolicy() {
@@ -83,7 +137,8 @@ function applyWebRtcPrivacyPolicy() {
     sendTelemetry({
       type: "webrtc_policy_status",
       status: "API_UNAVAILABLE",
-      detail: "browser.privacy.network.webRTCIPHandlingPolicy is not exposed in this GeckoView build"
+      detail:
+        "browser.privacy.network.webRTCIPHandlingPolicy is not exposed in this GeckoView runtime"
     });
     return;
   }
@@ -92,10 +147,13 @@ function applyWebRtcPrivacyPolicy() {
     .set({ value: "proxy_only" })
     .then(() => browser.privacy.network.webRTCIPHandlingPolicy.get({}))
     .then((result) => {
+      const value = result && result.value ? result.value : "unknown";
+      const control =
+        result && result.levelOfControl ? result.levelOfControl : "unknown";
       sendTelemetry({
         type: "webrtc_policy_status",
-        status: "APPLIED",
-        detail: `webRTCIPHandlingPolicy=${result && result.value ? result.value : "unknown"} (level=${result && result.levelOfControl ? result.levelOfControl : "unknown"})`
+        status: value === "proxy_only" ? "APPLIED" : "NOT_EFFECTIVE",
+        detail: `webRTCIPHandlingPolicy=${value} (levelOfControl=${control})`
       });
     })
     .catch((err) => {
@@ -107,15 +165,39 @@ function applyWebRtcPrivacyPolicy() {
     });
 }
 
+function removeTabBindingsForSession(sessionId) {
+  for (const [tabId, mappedSession] of sessionIdByTabId.entries()) {
+    if (mappedSession === sessionId) {
+      sessionIdByTabId.delete(tabId);
+    }
+  }
+}
+
 function handleNativeCommand(message) {
   if (!message || typeof message !== "object") {
     return;
   }
 
   switch (message.command) {
+    case "register_handshake": {
+      if (message.sessionId && message.nonce) {
+        pendingHandshakesBySessionId.set(message.sessionId, {
+          nonce: String(message.nonce),
+          contextId: String(message.contextId || "")
+        });
+        removeTabBindingsForSession(message.sessionId);
+        sendTelemetry({
+          type: "handshake_registered",
+          sessionId: message.sessionId,
+          detail: `Awaiting deterministic handshake for ${message.sessionId}`
+        });
+      }
+      break;
+    }
+
     case "sync_routes": {
       routesBySessionId.clear();
-      sessionIdByContextId.clear();
+      sessionIdByUniqueCookieStoreId.clear();
       if (typeof message.globalFailClosedForUnmapped === "boolean") {
         globalFailClosedForUnmapped = message.globalFailClosedForUnmapped;
       }
@@ -123,52 +205,38 @@ function handleNativeCommand(message) {
       for (const route of routes) {
         if (!route || !route.sessionId) continue;
         routesBySessionId.set(route.sessionId, route);
-        if (route.contextId) {
-          sessionIdByContextId.set(route.contextId, route.sessionId);
-        }
-        if (typeof route.tabId === "number" && route.tabId >= 0) {
-          sessionIdByTabId.set(route.tabId, route.sessionId);
+        // Only register a cookieStoreId if it is unique & non-generic
+        if (
+          route.observedCookieStoreId &&
+          !GENERIC_COOKIE_STORE_IDS.has(route.observedCookieStoreId)
+        ) {
+          sessionIdByUniqueCookieStoreId.set(
+            route.observedCookieStoreId,
+            route.sessionId
+          );
         }
       }
       sendTelemetry({
         type: "routes_synced",
-        routeCount: routesBySessionId.size,
-        tabBindingCount: sessionIdByTabId.size,
-        detail: `Synced ${routesBySessionId.size} session route(s)`
+        detail: `Synced ${routesBySessionId.size} route(s); boundTabs=${sessionIdByTabId.size}`
       });
-      break;
-    }
-
-    case "bind_tab": {
-      if (typeof message.tabId === "number" && message.tabId >= 0 && message.sessionId) {
-        sessionIdByTabId.set(message.tabId, message.sessionId);
-        sendTelemetry({
-          type: "tab_bound",
-          sessionId: message.sessionId,
-          tabId: message.tabId,
-          detail: `Bound tabId=${message.tabId} to ${message.sessionId}`
-        });
-      }
       break;
     }
 
     case "unbind_session": {
       if (message.sessionId) {
         routesBySessionId.delete(message.sessionId);
-        for (const [tabId, mappedSession] of sessionIdByTabId.entries()) {
-          if (mappedSession === message.sessionId) {
-            sessionIdByTabId.delete(tabId);
-          }
-        }
-        for (const [ctx, mappedSession] of sessionIdByContextId.entries()) {
-          if (mappedSession === message.sessionId) {
-            sessionIdByContextId.delete(ctx);
+        pendingHandshakesBySessionId.delete(message.sessionId);
+        removeTabBindingsForSession(message.sessionId);
+        for (const [storeId, mapped] of sessionIdByUniqueCookieStoreId.entries()) {
+          if (mapped === message.sessionId) {
+            sessionIdByUniqueCookieStoreId.delete(storeId);
           }
         }
         sendTelemetry({
           type: "session_unbound",
           sessionId: message.sessionId,
-          detail: `Cleared proxy route & tab bindings for ${message.sessionId}`
+          detail: `Cleared route and tab binding for ${message.sessionId}`
         });
       }
       break;
@@ -184,9 +252,18 @@ function handleNativeCommand(message) {
   }
 }
 
+/**
+ * Resolves a network request to a registered session without ever guessing.
+ * Priority:
+ *  1) Exact trusted tabId match (for tab-scoped requests, tabId >= 0)
+ *  2) Exact unique non-default cookieStoreId match (strictly excluding generic stores)
+ *  3) Otherwise unmapped (never assigns to Session A or B by default)
+ */
 function resolveSessionForRequest(details) {
   const tabId = typeof details.tabId === "number" ? details.tabId : -1;
-  const cookieStoreId = typeof details.cookieStoreId === "string" ? details.cookieStoreId : "";
+  const cookieStoreId =
+    typeof details.cookieStoreId === "string" ? details.cookieStoreId : "";
+  const requestKind = classifyRequestOrigin(details);
 
   if (tabId >= 0 && sessionIdByTabId.has(tabId)) {
     const sessionId = sessionIdByTabId.get(tabId);
@@ -195,42 +272,34 @@ function resolveSessionForRequest(details) {
       route: routesBySessionId.get(sessionId) || null,
       matchedBy: "tabId",
       tabId,
-      cookieStoreId
+      cookieStoreId,
+      requestKind
     };
   }
 
-  if (cookieStoreId && sessionIdByContextId.has(cookieStoreId)) {
-    const sessionId = sessionIdByContextId.get(cookieStoreId);
+  if (
+    cookieStoreId &&
+    !GENERIC_COOKIE_STORE_IDS.has(cookieStoreId) &&
+    sessionIdByUniqueCookieStoreId.has(cookieStoreId)
+  ) {
+    const sessionId = sessionIdByUniqueCookieStoreId.get(cookieStoreId);
     return {
       sessionId,
       route: routesBySessionId.get(sessionId) || null,
       matchedBy: "cookieStoreId",
       tabId,
-      cookieStoreId
+      cookieStoreId,
+      requestKind
     };
-  }
-
-  // Also check if cookieStoreId contains a known contextId suffix
-  if (cookieStoreId) {
-    for (const [ctx, sessionId] of sessionIdByContextId.entries()) {
-      if (cookieStoreId.includes(ctx)) {
-        return {
-          sessionId,
-          route: routesBySessionId.get(sessionId) || null,
-          matchedBy: "cookieStoreId_substring",
-          tabId,
-          cookieStoreId
-        };
-      }
-    }
   }
 
   return {
     sessionId: null,
     route: null,
-    matchedBy: "unmapped",
+    matchedBy: tabId < 0 ? "unmapped_background" : "unmapped_tab",
     tabId,
-    cookieStoreId
+    cookieStoreId,
+    requestKind
   };
 }
 
@@ -254,6 +323,7 @@ function buildProxyInfo(route) {
     };
   }
   if (protocol === "SOCKS5") {
+    // Firefox/GeckoView ProxyInfo supports RFC 1929 username/password auth and proxyDNS on SOCKS5
     const info = {
       type: "socks",
       host: route.host,
@@ -269,33 +339,94 @@ function buildProxyInfo(route) {
   return null;
 }
 
-// Listen for handshake messages from session_probe.js so we capture Gecko's exact tabId & cookieStoreId
+// Deterministic privileged handshake handler from moz-extension://<uuid>/handshake.html
 browser.runtime.onMessage.addListener((message, sender) => {
   if (!message || message.type !== "poc_session_handshake") {
-    return;
+    return undefined;
   }
-  const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
-  const cookieStoreId =
+
+  const sessionId = String(message.sessionId || "");
+  const nonce = String(message.nonce || "");
+  const trustedTabId =
+    sender && sender.tab && typeof sender.tab.id === "number"
+      ? sender.tab.id
+      : -1;
+  const trustedCookieStoreId =
     sender && sender.tab && typeof sender.tab.cookieStoreId === "string"
       ? sender.tab.cookieStoreId
       : "";
 
-  if (message.sessionId && tabId >= 0) {
-    sessionIdByTabId.set(tabId, message.sessionId);
+  const pending = pendingHandshakesBySessionId.get(sessionId);
+  if (!pending || pending.nonce !== nonce) {
+    sendTelemetry({
+      type: "session_handshake_rejected",
+      sessionId: sessionId || null,
+      tabId: trustedTabId,
+      cookieStoreId: trustedCookieStoreId,
+      detail: "Rejected handshake: unknown or mismatched single-use nonce"
+    });
+    return Promise.resolve({ ok: false, reason: "nonce_mismatch" });
   }
+
+  if (trustedTabId < 0) {
+    sendTelemetry({
+      type: "session_handshake_rejected",
+      sessionId,
+      tabId: trustedTabId,
+      cookieStoreId: trustedCookieStoreId,
+      detail: "Rejected handshake: Gecko did not provide a valid sender.tab.id"
+    });
+    return Promise.resolve({ ok: false, reason: "missing_sender_tab_id" });
+  }
+
+  // Prevent Session A and Session B from ever sharing or overwriting each other's tabId
+  const existingOwner = sessionIdByTabId.get(trustedTabId);
+  if (existingOwner && existingOwner !== sessionId) {
+    sendTelemetry({
+      type: "session_handshake_conflict",
+      sessionId,
+      tabId: trustedTabId,
+      cookieStoreId: trustedCookieStoreId,
+      detail: `Rejected handshake: tabId=${trustedTabId} is already bound to ${existingOwner}`
+    });
+    return Promise.resolve({ ok: false, reason: "tab_id_conflict" });
+  }
+
+  // Commit exclusive binding and consume single-use nonce
+  removeTabBindingsForSession(sessionId);
+  sessionIdByTabId.set(trustedTabId, sessionId);
+  pendingHandshakesBySessionId.delete(sessionId);
+
+  if (
+    trustedCookieStoreId &&
+    !GENERIC_COOKIE_STORE_IDS.has(trustedCookieStoreId)
+  ) {
+    // Only index cookieStoreId if not already owned by a different session
+    const existingStoreOwner = sessionIdByUniqueCookieStoreId.get(trustedCookieStoreId);
+    if (!existingStoreOwner || existingStoreOwner === sessionId) {
+      sessionIdByUniqueCookieStoreId.set(trustedCookieStoreId, sessionId);
+    }
+  }
+
   sendTelemetry({
-    type: "session_handshake",
-    sessionId: message.sessionId || null,
-    tabId,
-    cookieStoreId,
-    detail: `Observed tabId=${tabId}, cookieStoreId=${cookieStoreId || "(empty)"}`
+    type: "session_handshake_confirmed",
+    sessionId,
+    nonce,
+    tabId: trustedTabId,
+    cookieStoreId: trustedCookieStoreId,
+    detail: `Confirmed exclusive binding: ${sessionId} -> tabId=${trustedTabId} (cookieStoreId=${trustedCookieStoreId || "empty"})`
+  });
+
+  return Promise.resolve({
+    ok: true,
+    tabId: trustedTabId,
+    cookieStoreId: trustedCookieStoreId
   });
 });
 
-// Layer 1 Fail-Closed Guard: hard-cancel requests before DNS/socket creation when fail-closed blocks them
+// Layer 1 Fail-Closed Guard: cancel unmapped/disabled/invalid HTTP(S) requests before socket creation
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
-    // Allow internal about:/moz-extension:/data: documents used for session handshake
     if (
       !details.url ||
       (!details.url.startsWith("http://") && !details.url.startsWith("https://"))
@@ -303,18 +434,25 @@ browser.webRequest.onBeforeRequest.addListener(
       return {};
     }
 
+    const safeUrl = sanitizeUrlForTelemetry(details.url);
     const resolved = resolveSessionForRequest(details);
+
     if (!resolved.route) {
       if (globalFailClosedForUnmapped) {
+        const isBackground = resolved.tabId < 0;
         sendTelemetry({
-          type: "request_blocked_fail_closed",
+          type: isBackground
+            ? "background_request_blocked_fail_closed"
+            : "request_blocked_fail_closed",
           sessionId: resolved.sessionId,
           tabId: resolved.tabId,
           cookieStoreId: resolved.cookieStoreId,
           matchedBy: resolved.matchedBy,
-          url: details.url,
+          url: safeUrl,
           proxySummary: "BLOCKED",
-          detail: "Fail-closed: unmapped request canceled before network egress"
+          detail: isBackground
+            ? `Fail-closed: blocked unmapped background/Service Worker request (${resolved.requestKind})`
+            : `Fail-closed: blocked unmapped tab request (${resolved.requestKind})`
         });
         return { cancel: true };
       }
@@ -329,9 +467,9 @@ browser.webRequest.onBeforeRequest.addListener(
           tabId: resolved.tabId,
           cookieStoreId: resolved.cookieStoreId,
           matchedBy: resolved.matchedBy,
-          url: details.url,
+          url: safeUrl,
           proxySummary: "BLOCKED",
-          detail: "Fail-closed: session requires proxy but none is active"
+          detail: `Fail-closed: ${resolved.sessionId} has no active proxy (${resolved.requestKind})`
         });
         return { cancel: true };
       }
@@ -346,9 +484,9 @@ browser.webRequest.onBeforeRequest.addListener(
         tabId: resolved.tabId,
         cookieStoreId: resolved.cookieStoreId,
         matchedBy: resolved.matchedBy,
-        url: details.url,
+        url: safeUrl,
         proxySummary: "INVALID_CONFIG",
-        detail: "Fail-closed: invalid proxy configuration canceled request"
+        detail: `Fail-closed: invalid proxy configuration on ${resolved.sessionId}`
       });
       return { cancel: true };
     }
@@ -359,9 +497,10 @@ browser.webRequest.onBeforeRequest.addListener(
   ["blocking"]
 );
 
-// Layer 2 Per-Session Proxy Router: assigns distinct ProxyInfo per session without direct fallback
+// Layer 2 Per-Session Proxy Router: assigns distinct ProxyInfo per session with zero direct fallback
 browser.proxy.onRequest.addListener(
   (details) => {
+    const safeUrl = sanitizeUrlForTelemetry(details.url);
     const resolved = resolveSessionForRequest(details);
 
     if (!resolved.route) {
@@ -372,9 +511,9 @@ browser.proxy.onRequest.addListener(
           tabId: resolved.tabId,
           cookieStoreId: resolved.cookieStoreId,
           matchedBy: resolved.matchedBy,
-          url: details.url,
+          url: safeUrl,
           proxySummary: "FAIL_CLOSED_BLACKHOLE",
-          detail: "Unmapped request routed to fail-closed blackhole (no direct fallback)"
+          detail: `Unmapped ${resolved.requestKind} routed to fail-closed blackhole (no direct fallback)`
         });
         return FAIL_CLOSED_BLACKHOLE;
       }
@@ -384,9 +523,9 @@ browser.proxy.onRequest.addListener(
         tabId: resolved.tabId,
         cookieStoreId: resolved.cookieStoreId,
         matchedBy: resolved.matchedBy,
-        url: details.url,
+        url: safeUrl,
         proxySummary: "DIRECT",
-        detail: "Unmapped request allowed direct (fail-closed disabled)"
+        detail: `Unmapped ${resolved.requestKind} allowed direct (fail-closed disabled)`
       });
       return { type: "direct" };
     }
@@ -401,9 +540,9 @@ browser.proxy.onRequest.addListener(
         tabId: resolved.tabId,
         cookieStoreId: resolved.cookieStoreId,
         matchedBy: resolved.matchedBy,
-        url: details.url,
+        url: safeUrl,
         proxySummary: "DIRECT",
-        detail: "Session explicitly set to Direct (fail-closed off)"
+        detail: `Session explicitly configured Direct (${resolved.requestKind})`
       });
       return { type: "direct" };
     }
@@ -419,12 +558,12 @@ browser.proxy.onRequest.addListener(
       tabId: resolved.tabId,
       cookieStoreId: resolved.cookieStoreId,
       matchedBy: resolved.matchedBy,
-      url: details.url,
+      url: safeUrl,
       proxySummary: sanitizeProxySummary(resolved.route),
-      detail: `Routed via ${sanitizeProxySummary(resolved.route)} (matchedBy=${resolved.matchedBy})`
+      detail: `Routed ${resolved.requestKind} via ${sanitizeProxySummary(resolved.route)}`
     });
 
-    // Return single ProxyInfo with NO direct fallback entry
+    // Return single ProxyInfo with NO direct fallback
     return proxyInfo;
   },
   { urls: ["<all_urls>"] }
@@ -434,10 +573,11 @@ browser.proxy.onRequest.addListener(
 browser.webRequest.onAuthRequired.addListener(
   (details) => {
     if (!details.isProxy) {
-      // Never leak proxy credentials to origin server 401 challenges
+      // Never supply proxy credentials to origin server HTTP 401 challenges
       return {};
     }
 
+    const safeUrl = sanitizeUrlForTelemetry(details.url);
     const resolved = resolveSessionForRequest(details);
     const route = resolved.route;
     if (!route || !route.enabled || !route.username) {
@@ -447,15 +587,19 @@ browser.webRequest.onAuthRequired.addListener(
         tabId: resolved.tabId,
         cookieStoreId: resolved.cookieStoreId,
         matchedBy: resolved.matchedBy,
-        url: details.url,
+        url: safeUrl,
         proxySummary: sanitizeProxySummary(route),
-        detail: "Proxy requested 407 auth but no credentials configured for session"
+        detail: "Proxy requested 407 auth but no credentials configured; canceled (fail-closed)"
       });
       return { cancel: true };
     }
 
-    const challengerHost = details.challenger && details.challenger.host ? details.challenger.host : "";
-    const challengerPort = details.challenger && details.challenger.port ? Number(details.challenger.port) : -1;
+    const challengerHost =
+      details.challenger && details.challenger.host ? details.challenger.host : "";
+    const challengerPort =
+      details.challenger && details.challenger.port
+        ? Number(details.challenger.port)
+        : -1;
     if (
       challengerHost.toLowerCase() !== String(route.host).toLowerCase() ||
       challengerPort !== Number(route.port)
@@ -466,7 +610,7 @@ browser.webRequest.onAuthRequired.addListener(
         tabId: resolved.tabId,
         cookieStoreId: resolved.cookieStoreId,
         matchedBy: resolved.matchedBy,
-        url: details.url,
+        url: safeUrl,
         proxySummary: sanitizeProxySummary(route),
         detail: `Refused auth: challenger ${challengerHost}:${challengerPort} != ${route.host}:${route.port}`
       });
@@ -483,9 +627,9 @@ browser.webRequest.onAuthRequired.addListener(
         tabId: resolved.tabId,
         cookieStoreId: resolved.cookieStoreId,
         matchedBy: resolved.matchedBy,
-        url: details.url,
+        url: safeUrl,
         proxySummary: sanitizeProxySummary(route),
-        detail: "Proxy rejected credentials after retry limit; canceling request (fail-closed)"
+        detail: `Proxy rejected credentials after ${MAX_AUTH_ATTEMPTS_PER_REQUEST} attempts; canceled (fail-closed)`
       });
       return { cancel: true };
     }
@@ -496,9 +640,9 @@ browser.webRequest.onAuthRequired.addListener(
       tabId: resolved.tabId,
       cookieStoreId: resolved.cookieStoreId,
       matchedBy: resolved.matchedBy,
-      url: details.url,
+      url: safeUrl,
       proxySummary: sanitizeProxySummary(route),
-      detail: `Supplied proxy auth for ${route.host}:${route.port} (attempt ${attempts})`
+      detail: `Supplied HTTP/HTTPS proxy auth for ${route.host}:${route.port} (attempt ${attempts}/${MAX_AUTH_ATTEMPTS_PER_REQUEST})`
     });
 
     return {
@@ -512,14 +656,17 @@ browser.webRequest.onAuthRequired.addListener(
   ["blocking"]
 );
 
-// Clean up auth retry tracking when requests finish or error
 function cleanupRequestTracking(details) {
   if (details && details.requestId) {
     authAttemptsByRequestId.delete(details.requestId);
   }
 }
-browser.webRequest.onCompleted.addListener(cleanupRequestTracking, { urls: ["<all_urls>"] });
-browser.webRequest.onErrorOccurred.addListener(cleanupRequestTracking, { urls: ["<all_urls>"] });
+browser.webRequest.onCompleted.addListener(cleanupRequestTracking, {
+  urls: ["<all_urls>"]
+});
+browser.webRequest.onErrorOccurred.addListener(cleanupRequestTracking, {
+  urls: ["<all_urls>"]
+});
 
 if (browser.proxy && browser.proxy.onError) {
   browser.proxy.onError.addListener((error) => {

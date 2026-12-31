@@ -4,7 +4,7 @@ import kotlinx.coroutines.flow.StateFlow
 import org.mozilla.geckoview.GeckoSession
 
 /**
- * Separate experimental interface for the Phase 4B GeckoView multi-profile proxy PoC.
+ * Separate experimental interface for the Phase 4B/4B.1 GeckoView multi-profile proxy PoC.
  * Intentionally isolated from production [com.example.engine.BrowserEngine],
  * [com.example.engine.WebBrowserEngine], and [com.example.engine.ProxyEngine].
  */
@@ -15,6 +15,7 @@ interface ExperimentalGeckoProxyEngine {
 
     fun initializeRuntime(): Result<Unit>
     fun openSession(slot: ExperimentalSessionSlot): Result<Unit>
+    fun retrySessionHandshake(slot: ExperimentalSessionSlot): Result<Unit>
     fun assignProxy(slot: ExperimentalSessionSlot, config: ExperimentalProxyConfig?): Result<Unit>
     fun setGlobalFailClosedForUnmapped(enabled: Boolean)
     fun loadUrl(slot: ExperimentalSessionSlot, rawUrl: String): Result<Unit>

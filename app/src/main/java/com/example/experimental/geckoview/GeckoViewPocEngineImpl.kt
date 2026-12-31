@@ -2,6 +2,8 @@ package com.example.experimental.geckoview
 
 import android.content.Context
 import android.os.Debug
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,6 +18,25 @@ import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebRequestError
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Deterministic timeout scheduler abstraction so handshake timeouts run on Android's main Looper
+ * in production PoC runs and execute deterministically in JVM/Robolectric unit tests.
+ */
+internal interface HandshakeTimeoutScheduler {
+    fun schedule(delayMs: Long, task: Runnable): () -> Unit
+}
+
+internal class MainLooperTimeoutScheduler : HandshakeTimeoutScheduler {
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun schedule(delayMs: Long, task: Runnable): () -> Unit {
+        handler.postDelayed(task, delayMs)
+        return { handler.removeCallbacks(task) }
+    }
+}
 
 /**
  * Low-level backend adapter abstracting direct Mozilla GeckoView JNI/native calls so
@@ -24,7 +45,7 @@ import java.io.File
  */
 internal interface GeckoBackendBridge {
     interface Callbacks {
-        fun onExtensionInstalled(installed: Boolean, error: String?)
+        fun onExtensionInstalled(installed: Boolean, handshakeUrl: String?, error: String?)
         fun onNativePortConnected(connected: Boolean)
         fun onTelemetryMessage(payload: JSONObject)
         fun onSessionLocationChanged(slot: ExperimentalSessionSlot, url: String)
@@ -37,7 +58,7 @@ internal interface GeckoBackendBridge {
 
     data class RuntimeInitResult(
         val startupMs: Long,
-        val configFileApplied: Boolean
+        val configFileWritten: Boolean
     )
 
     fun initializeRuntime(callbacks: Callbacks): Result<RuntimeInitResult>
@@ -54,7 +75,7 @@ internal interface GeckoBackendBridge {
 }
 
 /**
- * Concrete Mozilla GeckoView 143 backend bridge for the isolated Phase 4B PoC.
+ * Concrete Mozilla GeckoView 143 backend bridge for the isolated Phase 4B.1 PoC.
  * Lazily creates [GeckoRuntime] only when explicitly invoked by the user inside the PoC Lab.
  */
 internal class RealGeckoViewBackendBridge(
@@ -64,18 +85,16 @@ internal class RealGeckoViewBackendBridge(
     private var runtime: GeckoRuntime? = null
     private var builtInExtension: WebExtension? = null
     private var routerPort: WebExtension.Port? = null
-    private var activeCallbacks: GeckoBackendBridge.Callbacks? = null
     private val liveSessions = mutableMapOf<ExperimentalSessionSlot, GeckoSession>()
 
     override fun initializeRuntime(
         callbacks: GeckoBackendBridge.Callbacks
     ): Result<GeckoBackendBridge.RuntimeInitResult> = runCatching {
-        activeCallbacks = callbacks
         val existing = runtime
         if (existing != null) {
             return@runCatching GeckoBackendBridge.RuntimeInitResult(
                 startupMs = 0L,
-                configFileApplied = configFile().exists()
+                configFileWritten = configFile().exists()
             )
         }
 
@@ -95,7 +114,7 @@ internal class RealGeckoViewBackendBridge(
 
         GeckoBackendBridge.RuntimeInitResult(
             startupMs = startupMs,
-            configFileApplied = cfgFile.exists()
+            configFileWritten = cfgFile.exists()
         )
     }
 
@@ -116,10 +135,21 @@ internal class RealGeckoViewBackendBridge(
             .accept(
                 { extension ->
                     if (extension == null) {
-                        callbacks.onExtensionInstalled(false, "ensureBuiltIn returned null WebExtension.")
+                        callbacks.onExtensionInstalled(
+                            installed = false,
+                            handshakeUrl = null,
+                            error = "ensureBuiltIn returned null WebExtension."
+                        )
                         return@accept
                     }
                     builtInExtension = extension
+                    val baseUrl = extension.metaData.baseUrl
+                    val derivedHandshakeUrl = if (!baseUrl.isNullOrBlank()) {
+                        if (baseUrl.endsWith("/")) "${baseUrl}handshake.html" else "$baseUrl/handshake.html"
+                    } else {
+                        null
+                    }
+
                     extension.setMessageDelegate(
                         object : WebExtension.MessageDelegate {
                             override fun onConnect(port: WebExtension.Port) {
@@ -142,43 +172,20 @@ internal class RealGeckoViewBackendBridge(
                         },
                         NATIVE_ROUTER_APP_ID
                     )
-                    // Bind session message delegates for any already-open sessions
-                    liveSessions.forEach { (slot, session) ->
-                        attachSessionIdentificationBridge(slot, session, extension)
-                    }
-                    callbacks.onExtensionInstalled(true, null)
+                    callbacks.onExtensionInstalled(
+                        installed = true,
+                        handshakeUrl = derivedHandshakeUrl,
+                        error = null
+                    )
                 },
                 { throwable ->
                     callbacks.onExtensionInstalled(
-                        false,
-                        throwable?.message ?: "Failed to install built-in GeckoView proxy WebExtension."
+                        installed = false,
+                        handshakeUrl = null,
+                        error = throwable?.message ?: "Failed to install built-in GeckoView proxy WebExtension."
                     )
                 }
             )
-    }
-
-    private fun attachSessionIdentificationBridge(
-        slot: ExperimentalSessionSlot,
-        session: GeckoSession,
-        extension: WebExtension
-    ) {
-        session.webExtensionController.setMessageDelegate(
-            extension,
-            object : WebExtension.MessageDelegate {
-                override fun onMessage(
-                    nativeApp: String,
-                    message: Any,
-                    sender: WebExtension.MessageSender
-                ): GeckoResult<Any>? {
-                    val reply = JSONObject().apply {
-                        put("sessionId", slot.sessionId)
-                        put("contextId", slot.contextId)
-                    }
-                    return GeckoResult.fromValue(reply)
-                }
-            },
-            NATIVE_SESSION_BRIDGE_APP_ID
-        )
     }
 
     override fun openSession(
@@ -214,7 +221,7 @@ internal class RealGeckoViewBackendBridge(
                 error: WebRequestError
             ): GeckoResult<String>? {
                 callbacks.onSessionLoadError(slot, uri, error.category, error.code)
-                // Returning null uses Gecko's default error page (no silent fallback, no SSL bypass)
+                // Return null to let Gecko display its standard error page (never bypass SSL/proxy errors)
                 return null
             }
         }
@@ -241,11 +248,6 @@ internal class RealGeckoViewBackendBridge(
 
         session.open(rt)
         liveSessions[slot] = session
-        builtInExtension?.let { ext ->
-            attachSessionIdentificationBridge(slot, session, ext)
-        }
-        // Trigger zero-network about:blank load so session_probe.js binds tabId/cookieStoreId
-        session.loadUri("about:blank")
     }
 
     override fun postPortCommand(command: JSONObject): Boolean {
@@ -298,26 +300,34 @@ internal class RealGeckoViewBackendBridge(
         liveSessions.keys.toList().forEach { closeSession(it) }
         routerPort = null
         builtInExtension = null
-        // Note: GeckoRuntime in Mozilla GeckoView is process-singleton in practice;
-        // we release sessions cleanly and avoid re-creating a second runtime in the same process.
     }
 
     companion object {
         const val EXTENSION_ASSETS_URI = "resource://android/assets/experimental_gecko_proxy_ext/"
         const val EXTENSION_ID = "ample-poc-proxy@ampletech.local"
         const val NATIVE_ROUTER_APP_ID = "ample_poc_proxy_router"
-        const val NATIVE_SESSION_BRIDGE_APP_ID = "ample_poc_session_bridge"
     }
 }
 
 /**
- * Isolated Phase 4B implementation of [ExperimentalGeckoProxyEngine].
- * Coordinates two simultaneous GeckoSessions (Session A and Session B), each with its own
- * distinct `contextId`, proxy configuration, credentials, fail-closed gate, and telemetry log.
+ * Isolated Phase 4B.1 implementation of [ExperimentalGeckoProxyEngine].
+ *
+ * Enforces:
+ * - Deterministic local `moz-extension://` session handshake with single-use nonces,
+ *   cross-session conflict rejection, and explicit timeout failure states.
+ * - Strict fail-closed pre-flight gating: external HTTP/HTTPS navigation is blocked whenever
+ *   the router port is disconnected, the session handshake is not BOUND, or a fail-closed
+ *   session has no active proxy.
+ * - Sanitized telemetry (URL query/fragment/userinfo stripped, passwords/usernames/auth headers redacted).
  */
 class GeckoViewPocEngineImpl internal constructor(
     private val backend: GeckoBackendBridge,
-    private val clockMillis: () -> Long = { System.currentTimeMillis() }
+    private val timeoutScheduler: HandshakeTimeoutScheduler = MainLooperTimeoutScheduler(),
+    private val handshakeTimeoutMs: Long = ExperimentalProxyRoutingPolicy.DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    private val clockMillis: () -> Long = { System.currentTimeMillis() },
+    private val nonceGenerator: (ExperimentalSessionSlot) -> String = { slot ->
+        "hs_${slot.sessionId}_${nonceCounter.incrementAndGet()}_${UUID.randomUUID().toString().take(8)}"
+    }
 ) : ExperimentalGeckoProxyEngine {
 
     constructor(context: Context) : this(
@@ -338,11 +348,23 @@ class GeckoViewPocEngineImpl internal constructor(
     private val _telemetryEvents = MutableStateFlow<List<ExperimentalProxyTelemetryEvent>>(emptyList())
     override val telemetryEvents: StateFlow<List<ExperimentalProxyTelemetryEvent>> = _telemetryEvents.asStateFlow()
 
+    private var handshakeBaseUrl: String? = null
+    private val pendingHandshakeNonces = mutableMapOf<ExperimentalSessionSlot, String>()
+    private val pendingHandshakeCancels = mutableMapOf<ExperimentalSessionSlot, () -> Unit>()
+
     private val backendCallbacks = object : GeckoBackendBridge.Callbacks {
-        override fun onExtensionInstalled(installed: Boolean, error: String?) {
+        override fun onExtensionInstalled(
+            installed: Boolean,
+            handshakeUrl: String?,
+            error: String?
+        ) {
+            if (!handshakeUrl.isNullOrBlank()) {
+                handshakeBaseUrl = handshakeUrl
+            }
             _runtimeDiagnostics.update {
                 it.copy(
                     extensionInstalled = installed,
+                    handshakeUrlReady = !handshakeBaseUrl.isNullOrBlank(),
                     lastRuntimeError = error ?: it.lastRuntimeError
                 )
             }
@@ -353,19 +375,23 @@ class GeckoViewPocEngineImpl internal constructor(
                     detail = error ?: "Built-in GeckoView proxy WebExtension installed"
                 )
             )
+            triggerHandshakesForAwaitingSessions()
         }
 
         override fun onNativePortConnected(connected: Boolean) {
             _runtimeDiagnostics.update { it.copy(nativePortConnected = connected) }
-            recordTelemetry(
-                ExperimentalProxyTelemetryEvent(
-                    timestampMillis = clockMillis(),
-                    type = if (connected) "native_port_connected" else "native_port_disconnected",
-                    detail = if (connected) "Connected to WebExtension proxy router" else "WebExtension router port disconnected"
-                )
-            )
             if (connected) {
+                recordTelemetry(
+                    ExperimentalProxyTelemetryEvent(
+                        timestampMillis = clockMillis(),
+                        type = "native_port_connected",
+                        detail = "Connected to WebExtension proxy router"
+                    )
+                )
                 pushRoutesToExtension()
+                triggerHandshakesForAwaitingSessions()
+            } else {
+                handleRouterDisconnected()
             }
         }
 
@@ -374,7 +400,9 @@ class GeckoViewPocEngineImpl internal constructor(
         }
 
         override fun onSessionLocationChanged(slot: ExperimentalSessionSlot, url: String) {
-            updateSession(slot) { it.copy(currentUrl = url) }
+            updateSession(slot) {
+                it.copy(currentUrl = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(url))
+            }
         }
 
         override fun onSessionTitleChanged(slot: ExperimentalSessionSlot, title: String) {
@@ -389,7 +417,7 @@ class GeckoViewPocEngineImpl internal constructor(
             updateSession(slot) {
                 it.copy(
                     isLoading = true,
-                    currentUrl = url,
+                    currentUrl = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(url),
                     lastError = null
                 )
             }
@@ -406,6 +434,7 @@ class GeckoViewPocEngineImpl internal constructor(
             category: Int,
             code: Int
         ) {
+            val safeUri = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(uri.orEmpty())
             val categoryLabel = when (category) {
                 WebRequestError.ERROR_CATEGORY_PROXY -> "PROXY_ERROR"
                 WebRequestError.ERROR_CATEGORY_SECURITY -> "TLS_SECURITY_ERROR"
@@ -413,7 +442,7 @@ class GeckoViewPocEngineImpl internal constructor(
                 WebRequestError.ERROR_CATEGORY_URI -> "URI_ERROR"
                 else -> "LOAD_ERROR($category)"
             }
-            val message = "$categoryLabel (code=$code) while loading ${uri ?: "page"} — fail-closed preserved (no direct fallback)."
+            val message = "$categoryLabel (code=$code) while loading ${safeUri.ifBlank { "page" }} — fail-closed preserved (no direct fallback)."
             updateSession(slot) {
                 it.copy(
                     isLoading = false,
@@ -425,7 +454,7 @@ class GeckoViewPocEngineImpl internal constructor(
                     timestampMillis = clockMillis(),
                     type = "gecko_load_error",
                     sessionId = slot.sessionId,
-                    url = uri.orEmpty(),
+                    url = safeUri,
                     detail = message
                 )
             )
@@ -440,7 +469,7 @@ class GeckoViewPocEngineImpl internal constructor(
                     it.copy(
                         runtimeInitialized = true,
                         runtimeStartupMs = it.runtimeStartupMs ?: info.startupMs,
-                        webRtcConfigFileApplied = info.configFileApplied,
+                        debugYamlConfigWritten = info.configFileWritten,
                         lastRuntimeError = null
                     )
                 }
@@ -448,7 +477,7 @@ class GeckoViewPocEngineImpl internal constructor(
                 Result.success(Unit)
             },
             onFailure = { error ->
-                val msg = error.message ?: "Failed to initialize GeckoRuntime."
+                val msg = sanitizeDetail(error.message ?: "Failed to initialize GeckoRuntime.")
                 _runtimeDiagnostics.update { it.copy(lastRuntimeError = msg) }
                 Result.failure(error)
             }
@@ -468,17 +497,188 @@ class GeckoViewPocEngineImpl internal constructor(
                 updateSession(slot) {
                     it.copy(
                         isOpen = true,
+                        handshakeState = ExperimentalHandshakeState.PENDING,
+                        handshakeError = null,
+                        boundTabId = null,
+                        observedCookieStoreId = "",
+                        lastMatchedBy = "",
                         lastError = null
                     )
                 }
-                pushRoutesToExtension()
+                startSessionHandshake(slot)
                 refreshMemoryMetrics()
                 Result.success(Unit)
             },
             onFailure = { error ->
-                updateSession(slot) { it.copy(lastError = error.message ?: "Failed to open session.") }
+                val msg = sanitizeDetail(error.message ?: "Failed to open session.")
+                updateSession(slot) {
+                    it.copy(
+                        handshakeState = ExperimentalHandshakeState.FAILED,
+                        handshakeError = msg,
+                        lastError = msg
+                    )
+                }
                 Result.failure(error)
             }
+        )
+    }
+
+    override fun retrySessionHandshake(slot: ExperimentalSessionSlot): Result<Unit> {
+        val current = _sessions.value[slot]
+            ?: return Result.failure(IllegalStateException("Unknown session slot."))
+        if (!current.isOpen) {
+            return openSession(slot)
+        }
+        return startSessionHandshake(slot)
+    }
+
+    private fun startSessionHandshake(slot: ExperimentalSessionSlot): Result<Unit> {
+        cancelHandshakeTimer(slot)
+
+        val diag = _runtimeDiagnostics.value
+        val baseUrl = handshakeBaseUrl
+        if (!diag.nativePortConnected || baseUrl.isNullOrBlank()) {
+            // Stay in PENDING with timeout running so caller sees explicit timeout if router never becomes ready
+            val pendingNonce = nonceGenerator(slot)
+            pendingHandshakeNonces[slot] = pendingNonce
+            updateSession(slot) {
+                it.copy(
+                    handshakeState = ExperimentalHandshakeState.PENDING,
+                    handshakeError = null,
+                    boundTabId = null
+                )
+            }
+            scheduleHandshakeTimeout(slot, pendingNonce)
+            return Result.success(Unit)
+        }
+
+        val nonce = nonceGenerator(slot)
+        pendingHandshakeNonces[slot] = nonce
+        updateSession(slot) {
+            it.copy(
+                handshakeState = ExperimentalHandshakeState.PENDING,
+                handshakeError = null,
+                boundTabId = null,
+                observedCookieStoreId = ""
+            )
+        }
+
+        val registered = backend.postPortCommand(
+            ExperimentalProxyRoutingPolicy.buildRegisterHandshakePayload(slot, nonce)
+        )
+        if (!registered) {
+            return failHandshake(slot, "Unable to send register_handshake to WebExtension port.")
+        }
+
+        scheduleHandshakeTimeout(slot, nonce)
+        val handshakeUri = ExperimentalProxyRoutingPolicy.buildHandshakeUri(baseUrl, slot, nonce)
+        val loadResult = backend.loadUri(slot, handshakeUri)
+        if (loadResult.isFailure) {
+            return failHandshake(
+                slot,
+                loadResult.exceptionOrNull()?.message ?: "Failed to load local extension handshake page."
+            )
+        }
+        return Result.success(Unit)
+    }
+
+    private fun triggerHandshakesForAwaitingSessions() {
+        val diag = _runtimeDiagnostics.value
+        if (!diag.nativePortConnected || handshakeBaseUrl.isNullOrBlank()) return
+        ExperimentalSessionSlot.entries.forEach { slot ->
+            val state = _sessions.value[slot]
+            if (state != null && state.isOpen && state.handshakeState == ExperimentalHandshakeState.PENDING && state.boundTabId == null) {
+                startSessionHandshake(slot)
+            }
+        }
+    }
+
+    private fun scheduleHandshakeTimeout(slot: ExperimentalSessionSlot, expectedNonce: String) {
+        cancelHandshakeTimer(slot)
+        val cancelFn = timeoutScheduler.schedule(handshakeTimeoutMs) {
+            if (pendingHandshakeNonces[slot] == expectedNonce &&
+                _sessions.value[slot]?.handshakeState != ExperimentalHandshakeState.BOUND
+            ) {
+                pendingHandshakeNonces.remove(slot)
+                pendingHandshakeCancels.remove(slot)
+                val msg = "${slot.displayName} handshake timed out after ${handshakeTimeoutMs}ms — external navigation blocked (fail-closed)."
+                updateSession(slot) {
+                    it.copy(
+                        handshakeState = ExperimentalHandshakeState.TIMED_OUT,
+                        handshakeError = msg,
+                        boundTabId = null,
+                        lastError = msg
+                    )
+                }
+                recordTelemetry(
+                    ExperimentalProxyTelemetryEvent(
+                        timestampMillis = clockMillis(),
+                        type = "session_handshake_timeout",
+                        sessionId = slot.sessionId,
+                        proxySummary = "BLOCKED",
+                        detail = msg
+                    )
+                )
+            }
+        }
+        pendingHandshakeCancels[slot] = cancelFn
+    }
+
+    private fun cancelHandshakeTimer(slot: ExperimentalSessionSlot) {
+        pendingHandshakeCancels.remove(slot)?.invoke()
+    }
+
+    private fun failHandshake(slot: ExperimentalSessionSlot, reason: String): Result<Unit> {
+        cancelHandshakeTimer(slot)
+        pendingHandshakeNonces.remove(slot)
+        val sanitizedReason = sanitizeDetail(reason)
+        updateSession(slot) {
+            it.copy(
+                handshakeState = ExperimentalHandshakeState.FAILED,
+                handshakeError = sanitizedReason,
+                boundTabId = null,
+                lastError = "Handshake failed — navigation blocked (fail-closed): $sanitizedReason"
+            )
+        }
+        recordTelemetry(
+            ExperimentalProxyTelemetryEvent(
+                timestampMillis = clockMillis(),
+                type = "session_handshake_failed",
+                sessionId = slot.sessionId,
+                proxySummary = "BLOCKED",
+                detail = sanitizedReason
+            )
+        )
+        return Result.failure(IllegalStateException(sanitizedReason))
+    }
+
+    private fun handleRouterDisconnected() {
+        // Cancel pending handshakes, best-effort stop active loads, and invalidate session bindings
+        // so zero new external requests can escape while router is disconnected.
+        ExperimentalSessionSlot.entries.forEach { slot ->
+            cancelHandshakeTimer(slot)
+            pendingHandshakeNonces.remove(slot)
+            val state = _sessions.value[slot]
+            if (state != null && state.isOpen) {
+                backend.stop(slot)
+                updateSession(slot) {
+                    it.copy(
+                        isLoading = false,
+                        handshakeState = ExperimentalHandshakeState.FAILED,
+                        handshakeError = "Proxy router disconnected; re-handshake required.",
+                        boundTabId = null,
+                        lastError = "Router disconnected — new external navigation blocked (fail-closed). Note: already in-flight sockets cannot be guaranteed to abort instantaneously."
+                    )
+                }
+            }
+        }
+        recordTelemetry(
+            ExperimentalProxyTelemetryEvent(
+                timestampMillis = clockMillis(),
+                type = "native_port_disconnected",
+                proxySummary = "BLOCKED",
+                detail = "WebExtension router disconnected; stopped open page loads and blocked new external navigation (fail-closed)."
+            )
         )
     }
 
@@ -497,6 +697,7 @@ class GeckoViewPocEngineImpl internal constructor(
         updateSession(slot) {
             it.copy(
                 assignedProxy = config,
+                authFailed = false,
                 lastError = null,
                 lastRoutedProxySummary = config?.redactedSummary() ?: "No proxy assigned (Fail-Closed)"
             )
@@ -527,60 +728,84 @@ class GeckoViewPocEngineImpl internal constructor(
         val normalized = ExperimentalProxyRoutingPolicy.validateNavigationUrl(rawUrl)
             ?: return Result.failure(IllegalArgumentException("Only http://, https://, or about:blank URLs are allowed."))
 
-        val sessionState = _sessions.value[slot]
+        val currentState = _sessions.value[slot]
             ?: return Result.failure(IllegalStateException("Unknown session slot."))
-        if (!sessionState.isOpen) {
+        if (!currentState.isOpen) {
             val openResult = openSession(slot)
             if (openResult.isFailure) return openResult
         }
 
-        // Fail-closed pre-flight guard: refuse HTTP/HTTPS navigation if native router port is
-        // not connected while a proxy or fail-closed policy is required.
+        val sessionState = _sessions.value[slot]!!
         val isExternalHttp = normalized.startsWith("http://") || normalized.startsWith("https://")
-        val assigned = _sessions.value[slot]?.assignedProxy
-        val requiresFailClosed = assigned?.failClosed ?: _runtimeDiagnostics.value.globalFailClosedForUnmapped
-        if (isExternalHttp && requiresFailClosed) {
+        val safeUrl = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(normalized)
+
+        if (isExternalHttp) {
             val diag = _runtimeDiagnostics.value
             if (!diag.nativePortConnected) {
-                val msg = "Fail-closed block: GeckoView WebExtension proxy router is not connected yet. Navigation blocked to prevent direct leak."
-                updateSession(slot) { it.copy(lastError = msg) }
-                recordTelemetry(
-                    ExperimentalProxyTelemetryEvent(
-                        timestampMillis = clockMillis(),
-                        type = "preflight_fail_closed_blocked",
-                        sessionId = slot.sessionId,
-                        url = normalized,
-                        proxySummary = "BLOCKED",
-                        detail = msg
-                    )
-                )
-                return Result.failure(IllegalStateException(msg))
+                val msg = "Fail-closed block: WebExtension proxy router is disconnected. External navigation refused."
+                return recordPreflightBlock(slot, safeUrl, msg)
             }
-            if (assigned == null || !assigned.enabled) {
+
+            if (sessionState.handshakeState != ExperimentalHandshakeState.BOUND ||
+                sessionState.boundTabId == null
+            ) {
+                val msg = "Fail-closed block: ${slot.displayName} identity is ${sessionState.handshakeState.label} (not bound to router). External navigation refused."
+                return recordPreflightBlock(slot, safeUrl, msg)
+            }
+
+            val assigned = sessionState.assignedProxy
+            val requiresFailClosed = assigned?.failClosed ?: diag.globalFailClosedForUnmapped
+            if (requiresFailClosed && (assigned == null || !assigned.enabled)) {
                 val msg = "Fail-closed block: ${slot.displayName} has no active proxy configured. Direct connection refused."
-                updateSession(slot) { it.copy(lastError = msg) }
-                recordTelemetry(
-                    ExperimentalProxyTelemetryEvent(
-                        timestampMillis = clockMillis(),
-                        type = "preflight_fail_closed_blocked",
-                        sessionId = slot.sessionId,
-                        url = normalized,
-                        proxySummary = "BLOCKED",
-                        detail = msg
-                    )
-                )
-                return Result.failure(IllegalStateException(msg))
+                return recordPreflightBlock(slot, safeUrl, msg)
+            }
+            if (requiresFailClosed && sessionState.authFailed) {
+                val msg = "Fail-closed block: ${slot.displayName} proxy authentication failed. Update proxy credentials before retrying."
+                return recordPreflightBlock(slot, safeUrl, msg)
             }
         }
 
-        // Sync latest routes right before loading
         pushRoutesToExtension()
         return backend.loadUri(slot, normalized).onFailure { error ->
-            updateSession(slot) { it.copy(lastError = error.message ?: "Navigation failed.") }
+            updateSession(slot) { it.copy(lastError = sanitizeDetail(error.message ?: "Navigation failed.")) }
         }
     }
 
+    private fun recordPreflightBlock(
+        slot: ExperimentalSessionSlot,
+        safeUrl: String,
+        message: String
+    ): Result<Unit> {
+        updateSession(slot) { it.copy(lastError = message) }
+        recordTelemetry(
+            ExperimentalProxyTelemetryEvent(
+                timestampMillis = clockMillis(),
+                type = "preflight_fail_closed_blocked",
+                sessionId = slot.sessionId,
+                tabId = _sessions.value[slot]?.boundTabId ?: -1,
+                url = safeUrl,
+                proxySummary = "BLOCKED",
+                detail = message
+            )
+        )
+        return Result.failure(IllegalStateException(message))
+    }
+
     override fun reload(slot: ExperimentalSessionSlot) {
+        val current = _sessions.value[slot] ?: return
+        val diag = _runtimeDiagnostics.value
+        val requiresFailClosed = current.assignedProxy?.failClosed ?: diag.globalFailClosedForUnmapped
+        if (!diag.nativePortConnected ||
+            current.handshakeState != ExperimentalHandshakeState.BOUND ||
+            (requiresFailClosed && current.authFailed)
+        ) {
+            recordPreflightBlock(
+                slot,
+                current.currentUrl,
+                "Fail-closed block: cannot reload while router is disconnected, session is unbound, or proxy auth failed."
+            )
+            return
+        }
         backend.reload(slot)
     }
 
@@ -605,7 +830,7 @@ class GeckoViewPocEngineImpl internal constructor(
                 Result.success(Unit)
             },
             onFailure = { error ->
-                val msg = error.message ?: "Failed to clear Gecko context storage."
+                val msg = sanitizeDetail(error.message ?: "Failed to clear Gecko context storage.")
                 updateSession(slot) { it.copy(lastError = msg) }
                 Result.failure(error)
             }
@@ -613,6 +838,8 @@ class GeckoViewPocEngineImpl internal constructor(
     }
 
     override fun closeSession(slot: ExperimentalSessionSlot): Result<Unit> {
+        cancelHandshakeTimer(slot)
+        pendingHandshakeNonces.remove(slot)
         backend.closeSession(slot)
         backend.postPortCommand(ExperimentalProxyRoutingPolicy.buildUnbindSessionPayload(slot))
         updateSession(slot) {
@@ -620,9 +847,12 @@ class GeckoViewPocEngineImpl internal constructor(
                 isOpen = false,
                 isLoading = false,
                 progress = 0,
+                handshakeState = ExperimentalHandshakeState.UNBOUND,
+                handshakeError = null,
                 boundTabId = null,
                 observedCookieStoreId = "",
-                lastMatchedBy = ""
+                lastMatchedBy = "",
+                authFailed = false
             )
         }
         pushRoutesToExtension()
@@ -668,44 +898,95 @@ class GeckoViewPocEngineImpl internal constructor(
         val tabId = payload.optInt("tabId", -1)
         val cookieStoreId = payload.optString("cookieStoreId", "")
         val matchedBy = payload.optString("matchedBy", "")
-        val url = payload.optString("url", "")
-        val proxySummary = payload.optString("proxySummary", "")
-        val rawDetail = payload.optString("detail", "")
-        val redactedDetail = ExperimentalProxyRoutingPolicy.redactSecrets(
-            rawText = rawDetail,
-            configs = _sessions.value.values.map { it.assignedProxy }
-        )
+        val safeUrl = ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(payload.optString("url", ""))
+        val proxySummary = sanitizeDetail(payload.optString("proxySummary", ""))
+        val redactedDetail = sanitizeDetail(payload.optString("detail", ""))
 
-        if (type == "webrtc_policy_status") {
-            val status = payload.optString("status", "UNKNOWN")
-            _runtimeDiagnostics.update {
-                it.copy(webRtcPolicyStatus = "$status: $redactedDetail")
+        when (type) {
+            "port_ready" -> {
+                val announcedUrl = payload.optString("handshakeUrl", "")
+                if (announcedUrl.isNotBlank()) {
+                    handshakeBaseUrl = announcedUrl
+                    _runtimeDiagnostics.update { it.copy(handshakeUrlReady = true) }
+                    triggerHandshakesForAwaitingSessions()
+                }
+            }
+
+            "webrtc_policy_status" -> {
+                val status = payload.optString("status", "UNKNOWN")
+                _runtimeDiagnostics.update {
+                    it.copy(webRtcPolicyStatus = "$status: $redactedDetail")
+                }
+            }
+
+            "session_handshake_confirmed" -> {
+                val slot = ExperimentalSessionSlot.fromSessionId(sessionId)
+                val nonce = payload.optString("nonce", "")
+                if (slot != null) {
+                    val expectedNonce = pendingHandshakeNonces[slot]
+                    val otherSlot = ExperimentalSessionSlot.entries.first { it != slot }
+                    val otherTabId = _sessions.value[otherSlot]?.boundTabId
+
+                    when {
+                        expectedNonce == null || expectedNonce != nonce -> {
+                            failHandshake(slot, "Handshake confirmation rejected: nonce mismatch.")
+                            return
+                        }
+                        tabId < 0 -> {
+                            failHandshake(slot, "Handshake confirmation rejected: invalid tabId=$tabId.")
+                            return
+                        }
+                        otherTabId != null && otherTabId == tabId -> {
+                            failHandshake(
+                                slot,
+                                "Identity conflict: tabId=$tabId is already exclusively bound to ${otherSlot.displayName}."
+                            )
+                            return
+                        }
+                        else -> {
+                            cancelHandshakeTimer(slot)
+                            pendingHandshakeNonces.remove(slot)
+                            updateSession(slot) {
+                                it.copy(
+                                    handshakeState = ExperimentalHandshakeState.BOUND,
+                                    handshakeError = null,
+                                    boundTabId = tabId,
+                                    observedCookieStoreId = cookieStoreId,
+                                    lastError = null
+                                )
+                            }
+                            pushRoutesToExtension()
+                        }
+                    }
+                }
+            }
+
+            "session_handshake_rejected", "session_handshake_conflict" -> {
+                val slot = ExperimentalSessionSlot.fromSessionId(sessionId)
+                if (slot != null) {
+                    failHandshake(slot, redactedDetail.ifBlank { "Handshake rejected by router ($type)." })
+                    return
+                }
             }
         }
 
         val slot = ExperimentalSessionSlot.fromSessionId(sessionId)
-        if (slot != null) {
+        if (slot != null && type != "session_handshake_confirmed") {
+            val isAuthError = type == "proxy_auth_rejected" ||
+                type == "proxy_auth_missing" ||
+                type == "proxy_auth_host_mismatch"
+            val isBlockError = type == "request_blocked_fail_closed" ||
+                type == "background_request_blocked_fail_closed" ||
+                type == "proxy_fail_closed_blackhole"
+
             updateSession(slot) { current ->
                 current.copy(
-                    boundTabId = if (tabId >= 0) tabId else current.boundTabId,
                     observedCookieStoreId = cookieStoreId.ifBlank { current.observedCookieStoreId },
                     lastMatchedBy = matchedBy.ifBlank { current.lastMatchedBy },
                     lastRoutedProxySummary = proxySummary.ifBlank { current.lastRoutedProxySummary },
-                    lastError = if (
-                        type == "request_blocked_fail_closed" ||
-                        type == "proxy_fail_closed_blackhole" ||
-                        type == "proxy_auth_rejected" ||
-                        type == "proxy_auth_missing" ||
-                        type == "proxy_auth_host_mismatch"
-                    ) {
-                        redactedDetail
-                    } else {
-                        current.lastError
-                    }
+                    authFailed = if (isAuthError) true else current.authFailed,
+                    lastError = if (isAuthError || isBlockError) redactedDetail else current.lastError
                 )
-            }
-            if (type == "session_handshake" && tabId >= 0) {
-                pushRoutesToExtension()
             }
         }
 
@@ -717,12 +998,18 @@ class GeckoViewPocEngineImpl internal constructor(
                 tabId = tabId,
                 cookieStoreId = cookieStoreId,
                 matchedBy = matchedBy,
-                url = url,
+                url = safeUrl,
                 proxySummary = proxySummary,
                 detail = redactedDetail
             )
         )
     }
+
+    private fun sanitizeDetail(raw: String): String =
+        ExperimentalProxyRoutingPolicy.redactSecrets(
+            rawText = raw,
+            configs = _sessions.value.values.map { it.assignedProxy }
+        )
 
     private fun updateSession(
         slot: ExperimentalSessionSlot,
@@ -742,5 +1029,6 @@ class GeckoViewPocEngineImpl internal constructor(
 
     companion object {
         private const val MAX_TELEMETRY_EVENTS = 80
+        private val nonceCounter = AtomicLong(0L)
     }
 }

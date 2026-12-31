@@ -1,7 +1,7 @@
 package com.example.experimental.geckoview
 
 /**
- * Strictly isolated Phase 4B experimental models for Mozilla GeckoView multi-session proxy PoC.
+ * Strictly isolated Phase 4B/4B.1 experimental models for Mozilla GeckoView multi-session proxy PoC.
  * Completely decoupled from production Room entities, WebView engine, and Phase 1-3.1 models.
  */
 
@@ -9,6 +9,14 @@ enum class ExperimentalProxyProtocol(val label: String) {
     HTTP("HTTP"),
     HTTPS("HTTPS"),
     SOCKS5("SOCKS5")
+}
+
+enum class ExperimentalHandshakeState(val label: String) {
+    UNBOUND("Unbound"),
+    PENDING("Binding…"),
+    BOUND("Bound"),
+    TIMED_OUT("Timed Out"),
+    FAILED("Failed")
 }
 
 enum class ExperimentalSessionSlot(
@@ -34,8 +42,9 @@ enum class ExperimentalSessionSlot(
 }
 
 /**
- * Per-session proxy configuration for the Phase 4B experiment.
- * Password is intentionally redacted in [toString] and never emitted in telemetry or logs.
+ * Per-session proxy configuration for the Phase 4B.1 experiment.
+ * Both username and password are redacted from [toString] and omitted from [redactedSummary]
+ * so telemetry and diagnostic UI never leak proxy credentials.
  */
 data class ExperimentalProxyConfig(
     val protocol: ExperimentalProxyProtocol,
@@ -51,14 +60,14 @@ data class ExperimentalProxyConfig(
 
     fun redactedSummary(): String {
         if (!enabled) return if (failClosed) "Disabled (Fail-Closed)" else "Direct (No Proxy)"
-        val authPart = if (hasCredentials) " [auth:${username.trim()}]" else ""
+        val authPart = if (hasCredentials) " [auth]" else ""
         val dnsPart = if (protocol == ExperimentalProxyProtocol.SOCKS5 && remoteDns) " [remoteDNS]" else ""
         return "${protocol.label}://${host.trim()}:$port$authPart$dnsPart"
     }
 
     override fun toString(): String =
         "ExperimentalProxyConfig(protocol=$protocol, host=$host, port=$port, " +
-            "username=$username, password=***REDACTED***, remoteDns=$remoteDns, " +
+            "hasCredentials=$hasCredentials, remoteDns=$remoteDns, " +
             "failClosed=$failClosed, enabled=$enabled)"
 }
 
@@ -87,10 +96,13 @@ data class ExperimentalSessionState(
     val currentUrl: String = "",
     val title: String = "",
     val assignedProxy: ExperimentalProxyConfig? = null,
+    val handshakeState: ExperimentalHandshakeState = ExperimentalHandshakeState.UNBOUND,
+    val handshakeError: String? = null,
     val boundTabId: Int? = null,
     val observedCookieStoreId: String = "",
     val lastMatchedBy: String = "",
     val lastRoutedProxySummary: String = "Not yet routed",
+    val authFailed: Boolean = false,
     val lastError: String? = null,
     val lastStorageCleanupStatus: String? = null
 )
@@ -101,8 +113,9 @@ data class ExperimentalRuntimeDiagnostics(
     val runtimeStartupMs: Long? = null,
     val extensionInstalled: Boolean = false,
     val nativePortConnected: Boolean = false,
-    val webRtcPolicyStatus: String = "PENDING",
-    val webRtcConfigFileApplied: Boolean = false,
+    val handshakeUrlReady: Boolean = false,
+    val webRtcPolicyStatus: String = "UNVERIFIED (PENDING)",
+    val debugYamlConfigWritten: Boolean = false,
     val globalFailClosedForUnmapped: Boolean = true,
     val processPssMb: Double? = null,
     val jvmHeapUsedMb: Double? = null,
@@ -110,5 +123,7 @@ data class ExperimentalRuntimeDiagnostics(
 ) {
     companion object {
         const val GECKOVIEW_POC_VERSION = "143.0.20251003115653"
+        const val LEAK_PROTECTION_DISCLAIMER =
+            "UNVERIFIED: DNS & WebRTC leak containment and SOCKS5 remote DNS require physical-device packet capture. Service Worker/background requests (tabId=-1) cannot be mapped per session and are blocked fail-closed."
     }
 }

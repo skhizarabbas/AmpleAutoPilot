@@ -13,21 +13,48 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * Robolectric lifecycle & contract tests for [GeckoViewPocEngineImpl] using a fake backend bridge.
+ * Robolectric lifecycle & security tests for [GeckoViewPocEngineImpl] using a fake backend bridge
+ * and deterministic timeout scheduler.
  *
- * NOTE: Because native Gecko (`libxul.so`) cannot execute inside a JVM test runner, these tests
- * validate Kotlin state transitions, context separation, fail-closed gating, telemetry handling,
- * storage cleanup calls, and session teardown—NOT real physical-device network isolation.
+ * IMPORTANT: Because native Gecko (`libxul.so`) cannot execute inside a JVM test runner, these
+ * tests validate Kotlin state transitions, deterministic handshake binding/timeouts, cross-session
+ * conflict rejection, fail-closed gating, router disconnect handling, telemetry redaction, and
+ * storage cleanup—NOT live GeckoView network isolation on physical Android hardware.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class GeckoViewPocEngineLifecycleTest {
+
+    private class FakeHandshakeTimeoutScheduler : HandshakeTimeoutScheduler {
+        private data class ScheduledTask(val delayMs: Long, val task: Runnable, var cancelled: Boolean = false)
+        private val tasks = mutableListOf<ScheduledTask>()
+
+        override fun schedule(delayMs: Long, task: Runnable): () -> Unit {
+            val entry = ScheduledTask(delayMs, task)
+            tasks.add(entry)
+            return { entry.cancelled = true }
+        }
+
+        fun pendingCount(): Int = tasks.count { !it.cancelled }
+
+        fun fireAllPending() {
+            val snapshot = tasks.filter { !it.cancelled }
+            snapshot.forEach {
+                if (!it.cancelled) {
+                    it.cancelled = true
+                    it.task.run()
+                }
+            }
+        }
+    }
 
     private class FakeGeckoBackendBridge : GeckoBackendBridge {
         var callbacks: GeckoBackendBridge.Callbacks? = null
         var runtimeInitCalls = 0
         val openedSlots = mutableListOf<ExperimentalSessionSlot>()
         val closedSlots = mutableListOf<ExperimentalSessionSlot>()
+        val stoppedSlots = mutableListOf<ExperimentalSessionSlot>()
+        val reloadedSlots = mutableListOf<ExperimentalSessionSlot>()
         val postedCommands = mutableListOf<JSONObject>()
         val loadedUris = mutableListOf<Pair<ExperimentalSessionSlot, String>>()
         val clearedContextIds = mutableListOf<String>()
@@ -42,7 +69,7 @@ class GeckoViewPocEngineLifecycleTest {
             return Result.success(
                 GeckoBackendBridge.RuntimeInitResult(
                     startupMs = 42L,
-                    configFileApplied = true
+                    configFileWritten = true
                 )
             )
         }
@@ -66,8 +93,13 @@ class GeckoViewPocEngineLifecycleTest {
             return Result.success(Unit)
         }
 
-        override fun reload(slot: ExperimentalSessionSlot) = Unit
-        override fun stop(slot: ExperimentalSessionSlot) = Unit
+        override fun reload(slot: ExperimentalSessionSlot) {
+            reloadedSlots.add(slot)
+        }
+
+        override fun stop(slot: ExperimentalSessionSlot) {
+            stoppedSlots.add(slot)
+        }
 
         override fun clearSessionContextStorage(contextId: String): Result<Unit> {
             if (failStorageClear) {
@@ -90,17 +122,71 @@ class GeckoViewPocEngineLifecycleTest {
         }
     }
 
+    private fun createEngine(
+        fake: FakeGeckoBackendBridge = FakeGeckoBackendBridge(),
+        scheduler: FakeHandshakeTimeoutScheduler = FakeHandshakeTimeoutScheduler()
+    ): Triple<GeckoViewPocEngineImpl, FakeGeckoBackendBridge, FakeHandshakeTimeoutScheduler> {
+        var counter = 0
+        val engine = GeckoViewPocEngineImpl(
+            backend = fake,
+            timeoutScheduler = scheduler,
+            handshakeTimeoutMs = 5_000L,
+            clockMillis = { 1_700_000_000_000L },
+            nonceGenerator = { slot -> "nonce_${slot.sessionId}_${++counter}" }
+        )
+        return Triple(engine, fake, scheduler)
+    }
+
+    private fun connectExtensionReady(fake: FakeGeckoBackendBridge) {
+        fake.callbacks?.onExtensionInstalled(
+            installed = true,
+            handshakeUrl = "moz-extension://test-uuid/handshake.html",
+            error = null
+        )
+        fake.callbacks?.onNativePortConnected(true)
+    }
+
+    private fun lastRegisteredNonceFor(fake: FakeGeckoBackendBridge, slot: ExperimentalSessionSlot): String =
+        fake.postedCommands
+            .last { it.optString("command") == "register_handshake" && it.optString("sessionId") == slot.sessionId }
+            .getString("nonce")
+
+    private fun confirmHandshake(
+        fake: FakeGeckoBackendBridge,
+        slot: ExperimentalSessionSlot,
+        tabId: Int,
+        nonce: String = lastRegisteredNonceFor(fake, slot),
+        cookieStoreId: String = "firefox-default"
+    ) {
+        fake.callbacks?.onTelemetryMessage(
+            JSONObject().apply {
+                put("type", "session_handshake_confirmed")
+                put("sessionId", slot.sessionId)
+                put("nonce", nonce)
+                put("tabId", tabId)
+                put("cookieStoreId", cookieStoreId)
+                put("detail", "Bound ${slot.sessionId} to tabId=$tabId")
+            }
+        )
+    }
+
     @Test
-    fun dualSessionsOpenIndependentlyAndSyncDistinctProxies() {
-        val fake = FakeGeckoBackendBridge()
-        val engine = GeckoViewPocEngineImpl(backend = fake, clockMillis = { 1_700_000_000_000L })
+    fun handshakeSuccessBindsIndependentSessionsAndAllowsSimultaneousNavigation() {
+        val (engine, fake, scheduler) = createEngine()
 
         assertTrue(engine.initializeRuntime().isSuccess)
-        fake.callbacks?.onExtensionInstalled(true, null)
-        fake.callbacks?.onNativePortConnected(true)
+        connectExtensionReady(fake)
 
         assertTrue(engine.openSession(ExperimentalSessionSlot.SESSION_A).isSuccess)
         assertTrue(engine.openSession(ExperimentalSessionSlot.SESSION_B).isSuccess)
+
+        // Both sessions must load the local moz-extension:// handshake page with distinct nonces
+        val nonceA = lastRegisteredNonceFor(fake, ExperimentalSessionSlot.SESSION_A)
+        val nonceB = lastRegisteredNonceFor(fake, ExperimentalSessionSlot.SESSION_B)
+        assertTrue(fake.loadedUris.any { it.first == ExperimentalSessionSlot.SESSION_A && it.second.contains("nonce=$nonceA") })
+        assertTrue(fake.loadedUris.any { it.first == ExperimentalSessionSlot.SESSION_B && it.second.contains("nonce=$nonceB") })
+        assertEquals(ExperimentalHandshakeState.PENDING, engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).handshakeState)
+        assertEquals(ExperimentalHandshakeState.PENDING, engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B).handshakeState)
 
         val proxyA = ExperimentalProxyConfig(
             protocol = ExperimentalProxyProtocol.HTTP,
@@ -117,72 +203,134 @@ class GeckoViewPocEngineLifecycleTest {
             password = "passB",
             remoteDns = true
         )
-
         assertTrue(engine.assignProxy(ExperimentalSessionSlot.SESSION_A, proxyA).isSuccess)
         assertTrue(engine.assignProxy(ExperimentalSessionSlot.SESSION_B, proxyB).isSuccess)
 
-        // Simulate handshake telemetry binding distinct tabIds and cookieStoreIds
-        fake.callbacks?.onTelemetryMessage(
-            JSONObject().apply {
-                put("type", "session_handshake")
-                put("sessionId", "session_a")
-                put("tabId", 1)
-                put("cookieStoreId", "firefox-default")
-                put("detail", "Observed tabId=1")
-            }
-        )
-        fake.callbacks?.onTelemetryMessage(
-            JSONObject().apply {
-                put("type", "session_handshake")
-                put("sessionId", "session_b")
-                put("tabId", 2)
-                put("cookieStoreId", "firefox-default")
-                put("detail", "Observed tabId=2")
-            }
-        )
+        // Confirm both handshakes with distinct trusted tabIds
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 11, nonce = nonceA)
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_B, tabId = 22, nonce = nonceB)
 
         val stateA = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
         val stateB = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B)
+        assertEquals(ExperimentalHandshakeState.BOUND, stateA.handshakeState)
+        assertEquals(ExperimentalHandshakeState.BOUND, stateB.handshakeState)
+        assertEquals(11, stateA.boundTabId)
+        assertEquals(22, stateB.boundTabId)
+        assertEquals(0, scheduler.pendingCount())
 
-        assertTrue(stateA.isOpen)
-        assertTrue(stateB.isOpen)
-        assertEquals(1, stateA.boundTabId)
-        assertEquals(2, stateB.boundTabId)
-        assertEquals(proxyA, stateA.assignedProxy)
-        assertEquals(proxyB, stateB.assignedProxy)
-
-        // Both sessions can load URLs simultaneously once port is connected and proxies are assigned
-        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://api.ipify.org").isSuccess)
-        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_B, "https://api.ipify.org").isSuccess)
-        assertEquals(
-            listOf(
-                ExperimentalSessionSlot.SESSION_A to "https://api.ipify.org",
-                ExperimentalSessionSlot.SESSION_B to "https://api.ipify.org"
-            ),
-            fake.loadedUris
-        )
+        // External navigation now succeeds on both sessions simultaneously
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://api.ipify.org?format=json").isSuccess)
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_B, "https://api.ipify.org?format=json").isSuccess)
+        assertTrue(fake.loadedUris.contains(ExperimentalSessionSlot.SESSION_A to "https://api.ipify.org?format=json"))
+        assertTrue(fake.loadedUris.contains(ExperimentalSessionSlot.SESSION_B to "https://api.ipify.org?format=json"))
     }
 
     @Test
-    fun failClosedBlocksNavigationWhenPortDisconnectedOrProxyUnassigned() {
-        val fake = FakeGeckoBackendBridge()
-        val engine = GeckoViewPocEngineImpl(backend = fake, clockMillis = { 1_700_000_000_000L })
+    fun handshakeTimeoutBlocksNavigationFailClosedAndRecoversOnRetry() {
+        val (engine, fake, scheduler) = createEngine()
+
+        engine.initializeRuntime()
+        connectExtensionReady(fake)
+        engine.openSession(ExperimentalSessionSlot.SESSION_A)
+        engine.assignProxy(
+            ExperimentalSessionSlot.SESSION_A,
+            ExperimentalProxyConfig(ExperimentalProxyProtocol.HTTP, "10.0.0.1", 8080)
+        )
+
+        // Handshake never confirms -> timeout fires
+        assertEquals(1, scheduler.pendingCount())
+        scheduler.fireAllPending()
+
+        val timedOutState = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        assertEquals(ExperimentalHandshakeState.TIMED_OUT, timedOutState.handshakeState)
+        assertNull(timedOutState.boundTabId)
+        assertTrue(timedOutState.handshakeError.orEmpty().contains("timed out"))
+
+        // External navigation MUST be blocked fail-closed
+        val blocked = engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com")
+        assertTrue(blocked.isFailure)
+        assertFalse(fake.loadedUris.any { it.second == "https://example.com" })
+
+        // Explicit retry starts a fresh nonce handshake and succeeds upon confirmation
+        assertTrue(engine.retrySessionHandshake(ExperimentalSessionSlot.SESSION_A).isSuccess)
+        assertEquals(ExperimentalHandshakeState.PENDING, engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).handshakeState)
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 41)
+
+        val recovered = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        assertEquals(ExperimentalHandshakeState.BOUND, recovered.handshakeState)
+        assertEquals(41, recovered.boundTabId)
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com").isSuccess)
+    }
+
+    @Test
+    fun sessionIdentityConflictAndInvalidNonceAreRejectedFailClosed() {
+        val (engine, fake, _) = createEngine()
+
+        engine.initializeRuntime()
+        connectExtensionReady(fake)
+        engine.openSession(ExperimentalSessionSlot.SESSION_A)
+        engine.openSession(ExperimentalSessionSlot.SESSION_B)
+        engine.assignProxy(
+            ExperimentalSessionSlot.SESSION_A,
+            ExperimentalProxyConfig(ExperimentalProxyProtocol.HTTP, "10.0.0.1", 8080)
+        )
+        engine.assignProxy(
+            ExperimentalSessionSlot.SESSION_B,
+            ExperimentalProxyConfig(ExperimentalProxyProtocol.HTTP, "10.0.0.2", 8080)
+        )
+
+        // Session A binds cleanly to tabId = 10
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 10)
+        assertEquals(ExperimentalHandshakeState.BOUND, engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).handshakeState)
+
+        // Attempt 1: Session B sends wrong nonce -> MUST fail closed
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_B, tabId = 20, nonce = "forged_nonce")
+        val afterBadNonce = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B)
+        assertEquals(ExperimentalHandshakeState.FAILED, afterBadNonce.handshakeState)
+        assertNull(afterBadNonce.boundTabId)
+        assertTrue(afterBadNonce.handshakeError.orEmpty().contains("nonce mismatch"))
+
+        // Attempt 2: Retry Session B, then try to claim Session A's already-bound tabId = 10 -> MUST fail closed
+        engine.retrySessionHandshake(ExperimentalSessionSlot.SESSION_B)
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_B, tabId = 10)
+
+        val afterConflict = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B)
+        assertEquals(ExperimentalHandshakeState.FAILED, afterConflict.handshakeState)
+        assertNull(afterConflict.boundTabId)
+        assertTrue(afterConflict.handshakeError.orEmpty().contains("already exclusively bound"))
+
+        // Session A remains undisturbed and exclusively bound to tabId = 10
+        val stateA = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        assertEquals(ExperimentalHandshakeState.BOUND, stateA.handshakeState)
+        assertEquals(10, stateA.boundTabId)
+
+        // Session B cannot navigate externally while FAILED
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_B, "https://example.org").isFailure)
+    }
+
+    @Test
+    fun failClosedBlocksExternalNavigationBeforePortHandshakeOrProxyAssignment() {
+        val (engine, fake, _) = createEngine()
 
         engine.initializeRuntime()
         engine.openSession(ExperimentalSessionSlot.SESSION_A)
 
-        // 1. Native port not connected yet -> fail-closed must block external HTTP/HTTPS navigation
-        val blockedBeforePort = engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com")
-        assertTrue(blockedBeforePort.isFailure)
-        assertTrue(fake.loadedUris.isEmpty())
+        // 1. Router port not connected -> blocked
+        val beforePort = engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com")
+        assertTrue(beforePort.isFailure)
+        assertFalse(fake.loadedUris.any { it.second == "https://example.com" })
 
-        // 2. Native port connected, but no proxy assigned on Session A -> fail-closed must still block
-        fake.callbacks?.onExtensionInstalled(true, null)
-        fake.callbacks?.onNativePortConnected(true)
+        // 2. Port connected, handshake still PENDING -> blocked
+        connectExtensionReady(fake)
+        val whilePending = engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com")
+        assertTrue(whilePending.isFailure)
+        assertFalse(fake.loadedUris.any { it.second == "https://example.com" })
 
-        val blockedNoProxy = engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com")
-        assertTrue(blockedNoProxy.isFailure)
-        assertTrue(fake.loadedUris.isEmpty())
+        // 3. Handshake confirmed, but no proxy assigned on fail-closed session -> blocked
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 7)
+        val withoutProxy = engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com")
+        assertTrue(withoutProxy.isFailure)
+        assertFalse(fake.loadedUris.any { it.second == "https://example.com" })
         assertTrue(
             engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
                 .lastError.orEmpty()
@@ -191,56 +339,114 @@ class GeckoViewPocEngineLifecycleTest {
     }
 
     @Test
-    fun proxyErrorAndAuthRejectionSurfaceErrorsWithoutLeakingPasswords() {
-        val fake = FakeGeckoBackendBridge()
-        val engine = GeckoViewPocEngineImpl(backend = fake, clockMillis = { 1_700_000_000_000L })
+    fun routerDisconnectionStopsOpenSessionsInvalidatesBindingsAndBlocksNewNavigation() {
+        val (engine, fake, _) = createEngine()
 
         engine.initializeRuntime()
+        connectExtensionReady(fake)
         engine.openSession(ExperimentalSessionSlot.SESSION_A)
         engine.assignProxy(
             ExperimentalSessionSlot.SESSION_A,
-            ExperimentalProxyConfig(
-                protocol = ExperimentalProxyProtocol.HTTP,
-                host = "10.0.0.5",
-                port = 8080,
-                username = "tester",
-                password = "UltraSecretPassword123!"
-            )
+            ExperimentalProxyConfig(ExperimentalProxyProtocol.HTTP, "10.0.0.5", 8080)
         )
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 55)
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://example.com").isSuccess)
 
-        // Simulate proxy auth rejection telemetry containing a raw secret (must be redacted!)
+        // Router disconnects unexpectedly
+        fake.callbacks?.onNativePortConnected(false)
+
+        val stateAfterDisconnect = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        assertFalse(engine.runtimeDiagnostics.value.nativePortConnected)
+        assertTrue(fake.stoppedSlots.contains(ExperimentalSessionSlot.SESSION_A))
+        assertEquals(ExperimentalHandshakeState.FAILED, stateAfterDisconnect.handshakeState)
+        assertNull(stateAfterDisconnect.boundTabId)
+        assertTrue(stateAfterDisconnect.lastError.orEmpty().contains("in-flight sockets"))
+
+        // New external loadUrl and reload must both be blocked fail-closed
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://blocked-after-disconnect.example").isFailure)
+        assertFalse(fake.loadedUris.any { it.second.contains("blocked-after-disconnect") })
+
+        engine.reload(ExperimentalSessionSlot.SESSION_A)
+        assertTrue(fake.reloadedSlots.isEmpty())
+    }
+
+    @Test
+    fun proxyAuthFailureStaysBlockedAndTelemetryRedactsCredentialsAndUrlQueries() {
+        val (engine, fake, _) = createEngine()
+
+        engine.initializeRuntime()
+        connectExtensionReady(fake)
+        engine.openSession(ExperimentalSessionSlot.SESSION_A)
+        val secretProxy = ExperimentalProxyConfig(
+            protocol = ExperimentalProxyProtocol.HTTP,
+            host = "10.0.0.5",
+            port = 8080,
+            username = "secretUserA",
+            password = "UltraSecretPassword123!"
+        )
+        engine.assignProxy(ExperimentalSessionSlot.SESSION_A, secretProxy)
+        confirmHandshake(fake, ExperimentalSessionSlot.SESSION_A, tabId = 7)
+
+        // Simulate proxy auth rejection telemetry containing password, username, auth header, and query token
         fake.callbacks?.onTelemetryMessage(
             JSONObject().apply {
                 put("type", "proxy_auth_rejected")
                 put("sessionId", "session_a")
                 put("tabId", 7)
-                put("detail", "Auth failed with UltraSecretPassword123!")
+                put("url", "https://alice:pw@target.example/api?api_key=TOPSECRET#hash")
+                put(
+                    "detail",
+                    "Auth failed for secretUserA / UltraSecretPassword123! Proxy-Authorization: Basic dGVzdDp0ZXN0"
+                )
             }
         )
 
         val stateAfterAuthFail = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        assertTrue(stateAfterAuthFail.authFailed)
         assertFalse(stateAfterAuthFail.lastError.orEmpty().contains("UltraSecretPassword123!"))
+        assertFalse(stateAfterAuthFail.lastError.orEmpty().contains("secretUserA"))
+        assertFalse(stateAfterAuthFail.lastError.orEmpty().contains("dGVzdDp0ZXN0"))
         assertTrue(stateAfterAuthFail.lastError.orEmpty().contains("***REDACTED***"))
-        assertTrue(engine.telemetryEvents.value.none { it.detail.contains("UltraSecretPassword123!") })
 
-        // Simulate GeckoView ERROR_CATEGORY_PROXY load error
+        val authEvent = engine.telemetryEvents.value.first { it.type == "proxy_auth_rejected" }
+        assertEquals("https://target.example/api?[REDACTED]", authEvent.url)
+        assertFalse(authEvent.url.contains("TOPSECRET"))
+        assertFalse(authEvent.url.contains("alice:pw"))
+        assertFalse(authEvent.detail.contains("UltraSecretPassword123!"))
+        assertFalse(authEvent.detail.contains("secretUserA"))
+
+        // While authFailed is true on a fail-closed session, navigation and reload stay blocked
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://retry-should-block.example").isFailure)
+        assertFalse(fake.loadedUris.any { it.second.contains("retry-should-block") })
+        engine.reload(ExperimentalSessionSlot.SESSION_A)
+        assertTrue(fake.reloadedSlots.isEmpty())
+
+        // Re-assigning proxy credentials clears authFailed and permits navigation again
+        engine.assignProxy(
+            ExperimentalSessionSlot.SESSION_A,
+            secretProxy.copy(password = "UpdatedValidPassword456!")
+        )
+        assertFalse(engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).authFailed)
+        assertTrue(engine.loadUrl(ExperimentalSessionSlot.SESSION_A, "https://retry-after-fix.example").isSuccess)
+
+        // Simulate GeckoView ERROR_CATEGORY_PROXY load error with sensitive query string
         fake.callbacks?.onSessionLoadError(
             slot = ExperimentalSessionSlot.SESSION_A,
-            uri = "https://example.com",
+            uri = "https://example.com/path?token=leakedToken",
             category = WebRequestError.ERROR_CATEGORY_PROXY,
             code = WebRequestError.ERROR_PROXY_CONNECTION_REFUSED
         )
         val stateAfterProxyError = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
         assertTrue(stateAfterProxyError.lastError.orEmpty().contains("PROXY_ERROR"))
-        assertTrue(stateAfterProxyError.lastError.orEmpty().contains("fail-closed"))
+        assertFalse(stateAfterProxyError.lastError.orEmpty().contains("leakedToken"))
     }
 
     @Test
     fun storageCleanupAndCloseSessionOperateOnlyOnTargetedSessionContext() {
-        val fake = FakeGeckoBackendBridge()
-        val engine = GeckoViewPocEngineImpl(backend = fake, clockMillis = { 1_700_000_000_000L })
+        val (engine, fake, _) = createEngine()
 
         engine.initializeRuntime()
+        connectExtensionReady(fake)
         engine.openSession(ExperimentalSessionSlot.SESSION_A)
         engine.openSession(ExperimentalSessionSlot.SESSION_B)
 
@@ -252,6 +458,7 @@ class GeckoViewPocEngineLifecycleTest {
         // Close only Session A; Session B must remain open
         assertTrue(engine.closeSession(ExperimentalSessionSlot.SESSION_A).isSuccess)
         assertFalse(engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).isOpen)
+        assertEquals(ExperimentalHandshakeState.UNBOUND, engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).handshakeState)
         assertTrue(engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B).isOpen)
         assertEquals(listOf(ExperimentalSessionSlot.SESSION_A), fake.closedSlots)
         assertTrue(

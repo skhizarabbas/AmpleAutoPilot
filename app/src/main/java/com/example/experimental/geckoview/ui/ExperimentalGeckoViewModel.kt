@@ -130,6 +130,14 @@ class ExperimentalGeckoViewModel(
 
     fun stop(slot: ExperimentalSessionSlot) = engine.stop(slot)
 
+    fun retrySessionHandshake(slot: ExperimentalSessionSlot) {
+        val result = engine.retrySessionHandshake(slot)
+        _statusMessage.value = result.fold(
+            onSuccess = { "${slot.displayName}: Retrying local extension session handshake…" },
+            onFailure = { "${slot.displayName}: ${it.message}" }
+        )
+    }
+
     fun clearSessionStorage(slot: ExperimentalSessionSlot) {
         val result = engine.clearSessionStorage(slot)
         _statusMessage.value = result.fold(

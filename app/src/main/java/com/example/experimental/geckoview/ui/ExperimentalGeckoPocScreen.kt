@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.experimental.geckoview.ExperimentalHandshakeState
 import com.example.experimental.geckoview.ExperimentalProxyProtocol
 import com.example.experimental.geckoview.ExperimentalProxyTelemetryEvent
 import com.example.experimental.geckoview.ExperimentalRuntimeDiagnostics
@@ -191,6 +192,7 @@ fun ExperimentalGeckoPocScreen(
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_A, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_A) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_A) },
+                                onRetryHandshake = { viewModel.retrySessionHandshake(ExperimentalSessionSlot.SESSION_A) },
                                 onLoadUrl = { viewModel.loadUrl(ExperimentalSessionSlot.SESSION_A, it) },
                                 onReload = { viewModel.reload(ExperimentalSessionSlot.SESSION_A) },
                                 onStop = { viewModel.stop(ExperimentalSessionSlot.SESSION_A) },
@@ -205,6 +207,7 @@ fun ExperimentalGeckoPocScreen(
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_B, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_B) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_B) },
+                                onRetryHandshake = { viewModel.retrySessionHandshake(ExperimentalSessionSlot.SESSION_B) },
                                 onLoadUrl = { viewModel.loadUrl(ExperimentalSessionSlot.SESSION_B, it) },
                                 onReload = { viewModel.reload(ExperimentalSessionSlot.SESSION_B) },
                                 onStop = { viewModel.stop(ExperimentalSessionSlot.SESSION_B) },
@@ -222,6 +225,7 @@ fun ExperimentalGeckoPocScreen(
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_A, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_A) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_A) },
+                                onRetryHandshake = { viewModel.retrySessionHandshake(ExperimentalSessionSlot.SESSION_A) },
                                 onLoadUrl = { viewModel.loadUrl(ExperimentalSessionSlot.SESSION_A, it) },
                                 onReload = { viewModel.reload(ExperimentalSessionSlot.SESSION_A) },
                                 onStop = { viewModel.stop(ExperimentalSessionSlot.SESSION_A) },
@@ -235,6 +239,7 @@ fun ExperimentalGeckoPocScreen(
                                 onUpdateForm = { viewModel.updateForm(ExperimentalSessionSlot.SESSION_B, it) },
                                 onApplyProxy = { viewModel.applyProxy(ExperimentalSessionSlot.SESSION_B) },
                                 onClearProxy = { viewModel.clearProxy(ExperimentalSessionSlot.SESSION_B) },
+                                onRetryHandshake = { viewModel.retrySessionHandshake(ExperimentalSessionSlot.SESSION_B) },
                                 onLoadUrl = { viewModel.loadUrl(ExperimentalSessionSlot.SESSION_B, it) },
                                 onReload = { viewModel.reload(ExperimentalSessionSlot.SESSION_B) },
                                 onStop = { viewModel.stop(ExperimentalSessionSlot.SESSION_B) },
@@ -368,9 +373,10 @@ private fun RuntimeDiagnosticsCard(
                 text = buildString {
                     appendLine("GeckoView: ${diagnostics.geckoViewVersion}")
                     appendLine("Runtime: ${if (diagnostics.runtimeInitialized) "INITIALIZED (${diagnostics.runtimeStartupMs ?: 0} ms)" else "NOT STARTED"}")
-                    appendLine("WebExtension: ${if (diagnostics.extensionInstalled) "INSTALLED" else "PENDING"} · Native Port: ${if (diagnostics.nativePortConnected) "CONNECTED" else "DISCONNECTED"}")
+                    appendLine("WebExtension: ${if (diagnostics.extensionInstalled) "INSTALLED" else "PENDING"} · Port: ${if (diagnostics.nativePortConnected) "CONNECTED" else "DISCONNECTED"}")
+                    appendLine("Handshake Page URL: ${if (diagnostics.handshakeUrlReady) "READY" else "PENDING"}")
                     appendLine("WebRTC Policy: ${diagnostics.webRtcPolicyStatus}")
-                    appendLine("YAML Prefs Applied: ${diagnostics.webRtcConfigFileApplied}")
+                    appendLine("Debug YAML Written: ${diagnostics.debugYamlConfigWritten} (debuggable builds only — unverified on release)")
                     val pssText = diagnostics.processPssMb?.let { String.format(Locale.US, "%.1f MB", it) } ?: "N/A"
                     val heapText = diagnostics.jvmHeapUsedMb?.let { String.format(Locale.US, "%.1f MB", it) } ?: "N/A"
                     append("Memory Snapshot: PSS $pssText · JVM Heap $heapText")
@@ -378,6 +384,20 @@ private fun RuntimeDiagnosticsCard(
                 style = MonoCodeStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Text(
+                    text = ExperimentalRuntimeDiagnostics.LEAK_PROTECTION_DISCLAIMER,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
 
             diagnostics.lastRuntimeError?.let { error ->
                 Text(
@@ -451,6 +471,7 @@ private fun SessionLabCard(
     onUpdateForm: ((SessionProxyFormState) -> SessionProxyFormState) -> Unit,
     onApplyProxy: () -> Unit,
     onClearProxy: () -> Unit,
+    onRetryHandshake: () -> Unit,
     onLoadUrl: (String?) -> Unit,
     onReload: () -> Unit,
     onStop: () -> Unit,
@@ -481,13 +502,19 @@ private fun SessionLabCard(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    val handshakeColor = when (state.handshakeState) {
+                        ExperimentalHandshakeState.BOUND -> MaterialTheme.colorScheme.primary
+                        ExperimentalHandshakeState.TIMED_OUT,
+                        ExperimentalHandshakeState.FAILED -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.secondary
+                    }
                     Text(
-                        text = "contextId=${state.slot.contextId} · tabId=${state.boundTabId ?: "pending"}",
+                        text = "Handshake: ${state.handshakeState.label} · tabId=${state.boundTabId ?: "unbound"}",
                         style = MonoCodeStyle,
-                        color = MaterialTheme.colorScheme.secondary
+                        color = handshakeColor
                     )
                     Text(
-                        text = "cookieStoreId=${state.observedCookieStoreId.ifBlank { "(pending)" }} · matchedBy=${state.lastMatchedBy.ifBlank { "none" }}",
+                        text = "contextId=${state.slot.contextId} · cookieStoreId=${state.observedCookieStoreId.ifBlank { "(pending)" }} · matchedBy=${state.lastMatchedBy.ifBlank { "none" }}",
                         style = MonoCodeStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -508,6 +535,33 @@ private fun SessionLabCard(
                 style = MonoCodeStyle,
                 color = MaterialTheme.colorScheme.primary
             )
+
+            if (state.isOpen && state.handshakeState != ExperimentalHandshakeState.BOUND) {
+                OutlinedButton(
+                    onClick = onRetryHandshake,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("poc_retry_handshake_$slotKey")
+                ) {
+                    Text("Retry Handshake (${state.handshakeState.label})")
+                }
+            }
+
+            state.handshakeError?.let { hsError ->
+                Text(
+                    text = "Handshake: $hsError",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            if (state.authFailed) {
+                Text(
+                    text = "Proxy authentication failed (blocked fail-closed until valid credentials are re-applied).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
 
             state.lastError?.let { error ->
                 Text(
@@ -610,13 +664,21 @@ private fun SessionLabCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("SOCKS Remote DNS", style = MaterialTheme.typography.labelMedium)
+                    Text("SOCKS Remote DNS (unverified)", style = MaterialTheme.typography.labelSmall)
                     Switch(
                         checked = form.remoteDns,
                         onCheckedChange = { checked -> onUpdateForm { it.copy(remoteDns = checked) } },
                         modifier = Modifier.testTag("poc_remote_dns_$slotKey")
                     )
                 }
+            }
+
+            if (form.protocol == ExperimentalProxyProtocol.SOCKS5) {
+                Text(
+                    text = "SOCKS5 supports no-auth and RFC 1929 username/password via ProxyInfo (no GSSAPI or interactive 407). Device verification required.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             Row(

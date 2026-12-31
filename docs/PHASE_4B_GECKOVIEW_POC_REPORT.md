@@ -181,3 +181,120 @@ Install `app/build/outputs/apk/debug/app-debug.apk` on a physical Android device
   2. **Explicit Approval to Raise `minSdk` from `24` to `26`:** Required so production can use a **currently supported, security-patched GeckoView release (`162+`)** instead of EOL GeckoView `143`.
   3. **Explicit Approval of Distribution Footprint:** Accept App Bundle / single-ABI `arm64-v8a` builds (~175 MB uncompressed / ~75–90 MB download delta) rather than a 684 MiB universal APK.
 - **If any of conditions 1–3 is rejected:** Switch to **NO-GO on GeckoView** and either accept a clearly labeled **single active app-wide WebView proxy** (Option A from Phase 4A) or keep ProxyEngine deferred.
+
+---
+
+## Phase 4B.1 — Reliability and Security Audit
+
+Phase 4B.1 was executed as a focused reliability, security, and honesty patch strictly inside the isolated experimental GeckoView PoC (`com.example.experimental.geckoview.*`, `assets/experimental_gecko_proxy_ext/*`, experimental tests, and this report). Production `AndroidWebViewBrowserEngine`, Room database, DataStore, WorkManager, Phase 1–3.1 features, `applicationId`, `namespace`, `minSdk = 24`, `targetSdk = 36`, and signing configuration were left completely untouched.
+
+### 1. Problems Found in Phase 4B
+
+1. **Unreliable `about:blank` Content-Script Handshake (`session_probe.js`):**
+   - Phase 4B relied on injecting `session_probe.js` into `about:blank` via `content_scripts` with `match_about_blank: true` and `<all_urls>`. In Firefox/GeckoView, top-level `about:blank` carries a null principal and does **not** reliably execute `<all_urls>` content scripts.
+   - `manifest.json` also lacked `"nativeMessagingFromContent"`, and the handshake had no single-use nonce verification, no cross-session `tabId` conflict check, no timeout state, and no hard pre-flight navigation gate preventing external loads before binding completed.
+2. **Overly Loose `cookieStoreId` Fallback Matching & Unclassified Background Traffic:**
+   - `background.js` and `ExperimentalProxyRoutingPolicy` accepted substring matching (`cookieStoreId.includes(contextId)`) and did not explicitly reject generic stores (`""`, `"firefox-default"`, `"firefox-private"`), risking accidental cross-session routing if GeckoView returned shared default cookie stores.
+   - Background / Service Worker requests (`tabId < 0`) were not distinctly classified or surfaced in telemetry vs. unmapped tab requests.
+3. **Fail-Closed & Disconnect Gaps:**
+   - `loadUrl()` permitted external navigation when `boundTabId == null` once the native port was connected, risking requests hitting the network before a session's tab identity was bound.
+   - `onNativePortConnected(false)` did not stop active loads, invalidate stale `boundTabId` bindings, block `reload()`, or clarify the real OS/socket boundary (blocking new requests vs. already in-flight TCP/TLS sockets).
+   - After proxy authentication failure, subsequent `loadUrl()` / `reload()` calls were not gated in pre-flight until updated credentials were applied.
+4. **Overstated Privacy/WebRTC Labels & Incomplete Telemetry Redaction:**
+   - `ExperimentalRuntimeDiagnostics` displayed `"YAML Prefs Applied: true"` without clarifying that GeckoView's `configFilePath` is only parsed on debuggable builds and that WebRTC/DNS containment is unverified until packet-captured on hardware.
+   - `ExperimentalProxyConfig.redactedSummary()` included proxy usernames (`username@host:port`), `toString()` exposed `username`, and telemetry URLs retained raw query strings, fragments, and embedded `user:pass@` userinfo.
+
+### 2. Fixes Implemented in Phase 4B.1
+
+1. **Deterministic Local Extension Handshake (Replacing `session_probe.js`):**
+   - Deleted `app/src/main/assets/experimental_gecko_proxy_ext/session_probe.js` and removed `content_scripts` from `manifest.json` (bumped to `0.2.0`, added `web_accessible_resources: ["handshake.html", "handshake.js"]`).
+   - Added privileged local zero-network `handshake.html` + `handshake.js` loaded at `moz-extension://<ext-uuid>/handshake.html?nonce=<nonce>&session=<sessionId>`.
+   - `GeckoViewPocEngineImpl` registers a single-use nonce with `background.js` (`register_handshake`), loads the local `moz-extension://` URL inside the target `GeckoSession`, and arms a 5,000 ms timeout (`HandshakeTimeoutScheduler`).
+   - `handshake.js` resolves `browser.tabs.getCurrent()` and calls `browser.runtime.sendMessage(...)`; `background.js` verifies the exact single-use nonce, reads trusted `sender.tab.id >= 0`, rejects cross-session `tabId` collisions (`session_handshake_conflict`), binds the session exclusively, and confirms via `session_handshake_confirmed`.
+   - Added explicit `ExperimentalHandshakeState` (`UNBOUND`, `PENDING`, `BOUND`, `TIMED_OUT`, `FAILED`) and a **Retry Handshake** recovery button in the PoC Lab UI (`ExperimentalGeckoPocScreen.kt` / `ExperimentalGeckoViewModel.kt`).
+2. **Strict Request Mapping & Background/Service Worker Classification:**
+   - Removed all substring `cookieStoreId` matching from both `background.js` and `ExperimentalProxyRoutingPolicy.kt`.
+   - Explicitly reject generic stores (`""`, `"firefox-default"`, `"firefox-private"`) and allow fallback only on an **exact** unique non-default `cookieStoreId` observed exclusively for one session.
+   - Classified requests into `main_frame`, `subresource(...)`, and `background_or_service_worker` (`tabId < 0`), blocking unmapped `tabId < 0` requests fail-closed (`background_request_blocked_fail_closed`) and never silently assigning unknown traffic to Session A or Session B.
+3. **Hardened Proxy Auth & Fail-Closed Enforcement:**
+   - Enforced `isProxy === true`, exact host/port match, and `MAX_AUTH_ATTEMPTS_PER_REQUEST = 2` in `background.js` and `ExperimentalProxyRoutingPolicy`.
+   - Added pre-flight fail-closed gating in `GeckoViewPocEngineImpl.loadUrl()` and `reload()`: external `http://`/`https://` navigation is refused unless `nativePortConnected && handshakeState == BOUND && boundTabId != null`, an enabled valid proxy exists (when fail-closed), and `!authFailed`.
+   - On `onNativePortConnected(false)` (`handleRouterDisconnected()`), open sessions receive best-effort `stop()`, bindings transition to `FAILED` (`boundTabId = null`), all new external `loadUrl()` / `reload()` calls are blocked fail-closed, and UI/telemetry explicitly note that already in-flight TCP/TLS sockets cannot be guaranteed to abort instantaneously.
+4. **Honest WebRTC/DNS/SOCKS5 Diagnostics & Strict Telemetry Redaction:**
+   - Renamed `webRtcConfigFileApplied` → `debugYamlConfigWritten`, initialized `webRtcPolicyStatus = "UNVERIFIED (PENDING)"`, added prominent `LEAK_PROTECTION_DISCLAIMER` in `RuntimeDiagnosticsCard`, labeled SOCKS5 remote DNS as `(unverified)`, and added an inline SOCKS5 auth capability note.
+   - Added `sanitizeUrlForTelemetry()` in both `background.js` and `ExperimentalProxyRoutingPolicy.kt` to strip query strings, fragments, and `user:pass@` userinfo (and mask non-HTTP schemes to `scheme://[internal]`).
+   - Removed usernames and passwords from `ExperimentalProxyConfig.redactedSummary()` (emits `[auth]` only) and `toString()`, and upgraded `redactSecrets()` to redact passwords, non-trivial usernames, and `Authorization` / `Proxy-Authorization` headers.
+
+### 3. GeckoView 143 API Limitations (Confirmed)
+
+1. **No Public `GeckoSession.getTabId()` API:** Java/Kotlin cannot directly query a `GeckoSession`'s WebExtension `tabId`; the local `moz-extension://` handshake remains required until/unless Mozilla exposes a native tab-ID mapping API.
+2. **Background & Service Worker Traffic (`tabId == -1`):** If GeckoView does not populate a session-unique non-default `cookieStoreId` on `tabId == -1` requests, Service Workers, background sync, and detached fetches **cannot** be mapped to Session A vs. Session B and are **blocked fail-closed** in this PoC.
+3. **`configFilePath` Is Debug-Only:** `GeckoRuntimeSettings.Builder.configFilePath(...)` is only applied on debuggable Android builds (`android:debuggable="true"`). Release builds cannot rely on YAML preferences for `network.proxy.socks_remote_dns` or `media.peerconnection.*` flags.
+4. **SOCKS5 Authentication Scope:** Firefox/GeckoView `proxy.ProxyInfo` supports no-auth and RFC 1929 username/password (`username` + `password` fields) alongside `proxyDNS: true`. It does **not** support SOCKS5 GSSAPI or interactive `webRequest.onAuthRequired` challenges for SOCKS5; physical-device verification against an RFC 1929 SOCKS5 server is still mandatory.
+5. **In-Flight Socket Termination Boundary:** Stopping a `GeckoSession` and disconnecting/blocking at the router prevents **new** external requests, but Android/Gecko cannot guarantee instantaneous teardown of already established in-flight TCP/TLS sockets at the exact millisecond the native port drops.
+6. **EOL GeckoView Version (`143.0.20251003115653`):** Still pinned solely to preserve `minSdk = 24` during Phase 4B/4B.1; production use still requires raising `minSdk` to `26` and upgrading to a supported GeckoView release.
+
+### 4. Verified vs. Unverified Behavior
+
+| Capability | Status | Evidence / Basis |
+| :--- | :---: | :--- |
+| Deterministic `moz-extension://` nonce handshake state machine, timeout, retry, & conflict rejection | **Verified (Mocked JVM)** | `GeckoViewPocEngineLifecycleTest` (Robolectric with fake bridge & deterministic timer) |
+| Strict exact `tabId` / unique non-default `cookieStoreId` matching & generic store rejection | **Verified (Mocked JVM)** | `ExperimentalProxyRoutingPolicyTest` (10 unit tests) |
+| Background (`tabId == -1`) fail-closed classification & blocking policy | **Verified (Mocked JVM)** | `ExperimentalProxyRoutingPolicyTest` |
+| Proxy auth `isProxy`, host/port verification, 2-attempt cap, & auth-failure fail-closed gating | **Verified (Mocked JVM)** | `ExperimentalProxyRoutingPolicyTest` + `GeckoViewPocEngineLifecycleTest` |
+| Router disconnection (`stop()`, binding invalidation, new navigation/reload blocking) | **Verified (Mocked JVM)** | `GeckoViewPocEngineLifecycleTest` |
+| Telemetry URL redaction (query/fragment/userinfo) & credential/header redaction | **Verified (Mocked JVM)** | `ExperimentalProxyRoutingPolicyTest` + `GeckoViewPocEngineLifecycleTest` |
+| Existing Phase 1–3.1 production app, Room DB, WebView multi-profile, & cleanup reliability | **Verified (JVM/Robolectric)** | 43 existing unit/Robolectric tests pass unchanged |
+| Real `moz-extension://handshake.html` execution & `browser.tabs.getCurrent()` in GeckoView 143 | **UNVERIFIED (Device Required)** | Native `libxul.so` cannot run in JVM Robolectric |
+| Simultaneous dual-session distinct exit IPs (Session A → Proxy A, Session B → Proxy B) | **UNVERIFIED (Device Required)** | Requires physical Android device + two live proxies |
+| Real RFC 1929 SOCKS5 auth & `proxyDNS: true` (zero local DNS leak) | **UNVERIFIED (Device Required)** | Requires packet capture on physical device + live SOCKS5 server |
+| WebRTC `privacy.network.webRTCIPHandlingPolicy` enforcement on debug & release builds | **UNVERIFIED (Device Required)** | Requires WebRTC leak test & packet capture on physical device |
+| GeckoView `cookieStoreId` actual runtime values for `geckoViewSessionContextId` & Service Workers | **UNVERIFIED (Device Required)** | Must be observed in live PoC Lab telemetry on device |
+
+### 5. Automated Tests & Actual Results
+
+> **Important Distinction:** All 60 tests below executed under the JVM/Robolectric unit test runner (`./gradlew :app:testDebugUnitTest`). Experimental Phase 4B.1 tests use a mocked `GeckoBackendBridge` and `FakeHandshakeTimeoutScheduler`; they verify Kotlin policy, state transitions, fail-closed gating, and redaction logic—they do **not** execute live GeckoView (`libxul.so`) networking.
+
+#### Command 1: `./gradlew :app:testDebugUnitTest`
+- **Result:** `BUILD SUCCESSFUL in 1m 26s` (exit code `0`)
+- **Total:** **60 tests executed, 0 failed, 0 errors, 0 skipped** across 13 test suites:
+  - **Production Phase 1–3.1 suites (43 tests, 0 failures):**
+    - `com.example.AmpleAutoPilotDatabaseTest`: 3 passed
+    - `com.example.BrowserTabStateStoreTest`: 3 passed
+    - `com.example.BrowserUrlValidatorTest`: 3 passed
+    - `com.example.BrowserViewModelTest`: 2 passed
+    - `com.example.ExampleRobolectricTest`: 1 passed
+    - `com.example.ExampleUnitTest`: 1 passed
+    - `com.example.InputValidatorAndEngineTest`: 4 passed
+    - `com.example.Phase2DatabaseAndWebViewTest`: 6 passed
+    - `com.example.Phase31CleanupReliabilityTest`: 9 passed
+    - `com.example.Phase3ProfileIsolationTest`: 9 passed
+    - `com.example.SessionsViewModelTest`: 2 passed
+  - **Experimental Phase 4B.1 suites (17 tests, 0 failures):**
+    - `com.example.experimental.geckoview.ExperimentalProxyRoutingPolicyTest`: 10 passed (slot isolation, proxy validation, exact `tabId`/unique `cookieStoreId`, generic/substring `cookieStoreId` & unknown tab fail-closed, background `tabId == -1` fail-closed, missing/disabled/invalid fail-closed, auth host/port/origin/retry cap, URL query/fragment/userinfo redaction, password/username/header redaction, handshake/sync/YAML builders)
+    - `com.example.experimental.geckoview.GeckoViewPocEngineLifecycleTest`: 7 passed (handshake success & simultaneous navigation, handshake timeout & retry recovery, cross-session `tabId` conflict & invalid nonce rejection, pre-flight fail-closed gating before port/handshake/proxy, router disconnection stopping loads & blocking new loads/reloads, proxy auth failure fail-closed blocking + telemetry redaction, isolated storage cleanup & close/shutdown)
+
+#### Command 2: `./gradlew :app:assembleDebug`
+- **Result:** `BUILD SUCCESSFUL in 22s` (exit code `0`)
+- **Output Artifact:** `app/build/outputs/apk/debug/app-debug.apk`
+- **Actual APK Size:** **`717,310,752 bytes`** (**~684.1 MiB** / `685M` in `ls -lh`; universal multi-ABI debug APK containing all 4 GeckoView ABIs).
+
+### 6. Physical-Device Verification Still Required
+
+Before any Phase 4C decision, install `app-debug.apk` on a physical Android device (e.g., Redmi Note 14) with two real proxies (Proxy A: authenticated HTTP/HTTPS; Proxy B: authenticated RFC 1929 SOCKS5) and verify:
+1. **Deterministic Local Handshake:** Confirm `moz-extension://<uuid>/handshake.html` loads cleanly in both Session A and Session B, both reach `Handshake: Bound` with distinct non-negative `tabId`s, and tapping **Retry Handshake** recovers cleanly if triggered.
+2. **Simultaneous Dual-Proxy Egress & Subresources:** Load IP-echo and multi-subresource pages concurrently in Session A and Session B; verify via server logs and telemetry that Session A exits strictly via Proxy A and Session B exits strictly via Proxy B with zero cross-routing.
+3. **Observed `cookieStoreId` & Service Worker Handling:** Inspect telemetry for actual `cookieStoreId` strings emitted by GeckoView 143 and test a Service Worker page to confirm whether `tabId == -1` requests are blocked fail-closed as designed.
+4. **Proxy Auth Failure & Recovery:** Supply wrong HTTP proxy credentials and wrong SOCKS5 credentials; confirm clean cancellation after 2 attempts, `authFailed` fail-closed blocking, zero credentials/queries in telemetry, and recovery after applying valid credentials.
+5. **Fail-Closed & Disconnect Behavior:** Kill Proxy A and verify via router/packet capture zero direct egress packets while Session B continues operating; also test backgrounding/process suspension behavior.
+6. **DNS & WebRTC Packet Capture:** Capture local DNS traffic during SOCKS5 navigation (`remoteDns = ON`) and test WebRTC ICE candidates in both debug and release-like conditions (without `configFilePath`).
+7. **Cold Startup & RAM Footprint:** Record real `runtimeStartupMs`, PSS MB, and JVM heap MB with both sessions active on Redmi Note 14.
+
+### 7. Updated Recommendation: **CONDITIONAL GO** (Unchanged Verdict, Higher Technical Readiness)
+
+- **Verdict:** **CONDITIONAL GO** — Phase 4B.1 eliminated the major code-level handshake, routing-guess, fail-closed, and telemetry-leak defects identified during the Phase 4B audit, making the PoC ready for physical-device proxy testing.
+- **Do NOT proceed to Phase 4C yet.** Full GO for Phase 4C remains gated on:
+  1. Passing all 7 physical-device verification checks above (especially real handshake reliability, dual-proxy egress isolation, SOCKS5 RFC 1929 auth + remote DNS, WebRTC containment without debug YAML, and Redmi Note 14 RAM/stability).
+  2. Explicit product sign-off to raise `minSdk` from `24` to `26` to move off EOL GeckoView `143` onto a supported GeckoView release (`162+`).
+  3. Explicit distribution sign-off for ABI splits / App Bundle packaging (`~175 MB` per-ABI uncompressed / `~75–90 MB` download delta vs. `684 MiB` universal APK).
+

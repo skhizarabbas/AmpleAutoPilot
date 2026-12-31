@@ -11,11 +11,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * JVM/Robolectric unit tests for Phase 4B routing, session-to-context mapping, proxy auth
- * verification, SOCKS5 remote DNS serialization, and fail-closed policy.
+ * JVM/Robolectric unit tests for Phase 4B.1 routing policy, strict tabId/cookieStoreId
+ * identity matching, background/Service Worker fail-closed handling, proxy auth verification,
+ * handshake payload generation, telemetry URL sanitization, and credential redaction.
  *
- * NOTE: These tests verify Kotlin policy & serialization logic only. They do NOT prove
- * real network-level isolation on physical Android hardware.
+ * IMPORTANT: These are pure/mocked JVM tests verifying Kotlin policy logic only.
+ * They do NOT execute live GeckoView (`libxul.so`) or prove real physical-device network isolation.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -46,24 +47,15 @@ class ExperimentalProxyRoutingPolicyTest {
         )
         assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(validHttp) is ExperimentalValidationResult.Valid)
 
-        val blankHost = validHttp.copy(host = "   ")
-        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(blankHost) is ExperimentalValidationResult.Invalid)
-
-        val schemeInHost = validHttp.copy(host = "http://192.168.1.50")
-        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(schemeInHost) is ExperimentalValidationResult.Invalid)
-
-        val invalidPortZero = validHttp.copy(port = 0)
-        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(invalidPortZero) is ExperimentalValidationResult.Invalid)
-
-        val invalidPortHigh = validHttp.copy(port = 70000)
-        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(invalidPortHigh) is ExperimentalValidationResult.Invalid)
-
-        val passwordWithoutUsername = validHttp.copy(username = "", password = "secretOnly")
-        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(passwordWithoutUsername) is ExperimentalValidationResult.Invalid)
+        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(validHttp.copy(host = "   ")) is ExperimentalValidationResult.Invalid)
+        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(validHttp.copy(host = "http://192.168.1.50")) is ExperimentalValidationResult.Invalid)
+        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(validHttp.copy(port = 0)) is ExperimentalValidationResult.Invalid)
+        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(validHttp.copy(port = 70000)) is ExperimentalValidationResult.Invalid)
+        assertTrue(ExperimentalProxyRoutingPolicy.validateProxyConfig(validHttp.copy(username = "", password = "secretOnly")) is ExperimentalValidationResult.Invalid)
     }
 
     @Test
-    fun simultaneousSessionsResolveToIndependentProxiesByTabIdAndContextId() {
+    fun simultaneousSessionsResolveIndependentlyByExactTabIdAndUniqueCookieStoreId() {
         val proxyA = ExperimentalProxyConfig(
             protocol = ExperimentalProxyProtocol.HTTP,
             host = "10.0.0.11",
@@ -85,9 +77,9 @@ class ExperimentalProxyRoutingPolicyTest {
             ExperimentalSessionSlot.SESSION_B.sessionId to proxyB
         )
         val tabMap = mapOf(101 to "session_a", 202 to "session_b")
-        val ctxMap = mapOf(
-            "ample_poc_session_a" to "session_a",
-            "ample_poc_session_b" to "session_b"
+        val uniqueCookieStores = mapOf(
+            "firefox-container-101" to "session_a",
+            "firefox-container-202" to "session_b"
         )
 
         val routeA = ExperimentalProxyRoutingPolicy.resolveRoute(
@@ -95,7 +87,7 @@ class ExperimentalProxyRoutingPolicyTest {
             cookieStoreId = "firefox-default",
             routesBySessionId = routes,
             sessionIdByTabId = tabMap,
-            sessionIdByContextId = ctxMap
+            sessionIdByUniqueCookieStoreId = uniqueCookieStores
         ) as ExperimentalProxyRoutingPolicy.RouteResolution.Proxied
 
         val routeB = ExperimentalProxyRoutingPolicy.resolveRoute(
@@ -103,7 +95,7 @@ class ExperimentalProxyRoutingPolicyTest {
             cookieStoreId = "firefox-default",
             routesBySessionId = routes,
             sessionIdByTabId = tabMap,
-            sessionIdByContextId = ctxMap
+            sessionIdByUniqueCookieStoreId = uniqueCookieStores
         ) as ExperimentalProxyRoutingPolicy.RouteResolution.Proxied
 
         assertEquals("session_a", routeA.sessionId)
@@ -122,31 +114,114 @@ class ExperimentalProxyRoutingPolicyTest {
         assertEquals(true, routeB.proxyDns)
         assertTrue(routeB.hasSocksCredentials)
 
-        // Also verify cookieStoreId fallback resolution when tabId is unavailable (-1)
-        val routeByCookieStore = ExperimentalProxyRoutingPolicy.resolveRoute(
-            tabId = -1,
-            cookieStoreId = "ample_poc_session_b",
+        // Exact unique non-default cookieStoreId resolves cleanly even if tabId is not present
+        val routeByExactUniqueStore = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 303,
+            cookieStoreId = "firefox-container-202",
             routesBySessionId = routes,
-            sessionIdByTabId = emptyMap(),
-            sessionIdByContextId = ctxMap
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = uniqueCookieStores
         ) as ExperimentalProxyRoutingPolicy.RouteResolution.Proxied
 
-        assertEquals("session_b", routeByCookieStore.sessionId)
-        assertEquals("cookieStoreId", routeByCookieStore.matchedBy)
-        assertEquals("10.0.0.22", routeByCookieStore.host)
+        assertEquals("session_b", routeByExactUniqueStore.sessionId)
+        assertEquals("cookieStoreId", routeByExactUniqueStore.matchedBy)
+        assertEquals("10.0.0.22", routeByExactUniqueStore.host)
     }
 
     @Test
-    fun failClosedBlocksUnmappedDisabledAndInvalidRoutesWithoutDirectFallback() {
-        val unmappedBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+    fun genericAndUnexpectedCookieStoreIdsAndUnknownTabsNeverMatchAndFailClosed() {
+        val proxyA = ExperimentalProxyConfig(
+            protocol = ExperimentalProxyProtocol.HTTP,
+            host = "10.0.0.11",
+            port = 8080
+        )
+        val routes = mapOf("session_a" to proxyA)
+        val tabMap = mapOf(101 to "session_a")
+        // Even if a caller mistakenly tried to map generic stores, policy must reject them
+        val uniqueCookieStores = mapOf(
+            "firefox-default" to "session_a",
+            "firefox-private" to "session_a",
+            "firefox-container-101" to "session_a"
+        )
+
+        assertTrue(ExperimentalProxyRoutingPolicy.isGenericCookieStoreId(""))
+        assertTrue(ExperimentalProxyRoutingPolicy.isGenericCookieStoreId("firefox-default"))
+        assertTrue(ExperimentalProxyRoutingPolicy.isGenericCookieStoreId("firefox-private"))
+        assertFalse(ExperimentalProxyRoutingPolicy.isGenericCookieStoreId("firefox-container-101"))
+
+        // Unknown tabId with generic firefox-default must NEVER guess Session A
+        val genericDefaultBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
             tabId = 999,
+            cookieStoreId = "firefox-default",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = uniqueCookieStores,
+            globalFailClosedForUnmapped = true
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertNull(genericDefaultBlocked.sessionId)
+        assertEquals("unmapped_tab", genericDefaultBlocked.matchedBy)
+        assertFalse(genericDefaultBlocked.isBackgroundRequest)
+
+        // Unknown tabId with generic firefox-private must fail closed
+        val genericPrivateBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 999,
+            cookieStoreId = "firefox-private",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = uniqueCookieStores,
+            globalFailClosedForUnmapped = true
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertNull(genericPrivateBlocked.sessionId)
+
+        // Substring or unexpected cookieStoreId must NEVER fuzzy-match
+        val substringBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 999,
+            cookieStoreId = "firefox-container-101-spoofed",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = uniqueCookieStores,
+            globalFailClosedForUnmapped = true
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertNull(substringBlocked.sessionId)
+        assertEquals("unmapped_tab", substringBlocked.matchedBy)
+    }
+
+    @Test
+    fun backgroundServiceWorkerRequestsWithNegativeTabIdAreClassifiedAndBlockedFailClosed() {
+        val proxyA = ExperimentalProxyConfig(
+            protocol = ExperimentalProxyProtocol.HTTP,
+            host = "10.0.0.11",
+            port = 8080
+        )
+        val routes = mapOf("session_a" to proxyA)
+        val tabMap = mapOf(101 to "session_a")
+
+        val bgBlocked = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = -1,
+            cookieStoreId = "firefox-default",
+            routesBySessionId = routes,
+            sessionIdByTabId = tabMap,
+            sessionIdByUniqueCookieStoreId = emptyMap(),
+            globalFailClosedForUnmapped = true
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+
+        assertNull(bgBlocked.sessionId)
+        assertTrue(bgBlocked.isBackgroundRequest)
+        assertEquals("unmapped_background", bgBlocked.matchedBy)
+        assertTrue(bgBlocked.reason.contains("Service Worker"))
+    }
+
+    @Test
+    fun failClosedBlocksMissingDisabledAndInvalidProxyConfigsWithoutDirectFallback() {
+        val missingProxy = ExperimentalProxyRoutingPolicy.resolveRoute(
+            tabId = 10,
             cookieStoreId = "",
             routesBySessionId = emptyMap(),
-            sessionIdByTabId = emptyMap(),
-            sessionIdByContextId = emptyMap(),
+            sessionIdByTabId = mapOf(10 to "session_a"),
+            sessionIdByUniqueCookieStoreId = emptyMap(),
             globalFailClosedForUnmapped = true
-        )
-        assertTrue(unmappedBlocked is ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked)
+        ) as ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked
+        assertEquals("session_a", missingProxy.sessionId)
 
         val disabledFailClosed = ExperimentalProxyConfig(
             protocol = ExperimentalProxyProtocol.HTTP,
@@ -160,7 +235,7 @@ class ExperimentalProxyRoutingPolicyTest {
             cookieStoreId = "",
             routesBySessionId = mapOf("session_a" to disabledFailClosed),
             sessionIdByTabId = mapOf(10 to "session_a"),
-            sessionIdByContextId = emptyMap()
+            sessionIdByUniqueCookieStoreId = emptyMap()
         )
         assertTrue(disabledResult is ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked)
 
@@ -176,13 +251,13 @@ class ExperimentalProxyRoutingPolicyTest {
             cookieStoreId = "",
             routesBySessionId = mapOf("session_a" to invalidFailClosed),
             sessionIdByTabId = mapOf(10 to "session_a"),
-            sessionIdByContextId = emptyMap()
+            sessionIdByUniqueCookieStoreId = emptyMap()
         )
         assertTrue(invalidResult is ExperimentalProxyRoutingPolicy.RouteResolution.FailClosedBlocked)
     }
 
     @Test
-    fun authChallengeStrictlyVerifiesIsProxyHostPortAndRetryCap() {
+    fun authChallengeStrictlyVerifiesIsProxyHostPortMissingCredsAndRetryCap() {
         val proxyA = ExperimentalProxyConfig(
             protocol = ExperimentalProxyProtocol.HTTP,
             host = "proxy-a.internal",
@@ -212,17 +287,37 @@ class ExperimentalProxyRoutingPolicyTest {
         assertEquals("userA", validDecision.username)
         assertEquals("top-secret-password", validDecision.password)
 
-        // Mismatched challenger host/port is canceled
-        val mismatchDecision = ExperimentalProxyRoutingPolicy.evaluateAuthChallenge(
+        // Host mismatch cancels
+        val hostMismatch = ExperimentalProxyRoutingPolicy.evaluateAuthChallenge(
             isProxyChallenge = true,
             challengerHost = "evil-proxy.example",
             challengerPort = 3128,
             assignedConfig = proxyA,
             attemptNumber = 1
         )
-        assertTrue(mismatchDecision is ExperimentalProxyRoutingPolicy.AuthDecision.Cancel)
+        assertTrue(hostMismatch is ExperimentalProxyRoutingPolicy.AuthDecision.Cancel)
 
-        // Exceeding retry limit cancels cleanly to prevent infinite 407 loop
+        // Port mismatch cancels
+        val portMismatch = ExperimentalProxyRoutingPolicy.evaluateAuthChallenge(
+            isProxyChallenge = true,
+            challengerHost = "proxy-a.internal",
+            challengerPort = 8080,
+            assignedConfig = proxyA,
+            attemptNumber = 1
+        )
+        assertTrue(portMismatch is ExperimentalProxyRoutingPolicy.AuthDecision.Cancel)
+
+        // Missing credentials cancels
+        val noCreds = ExperimentalProxyRoutingPolicy.evaluateAuthChallenge(
+            isProxyChallenge = true,
+            challengerHost = "proxy-a.internal",
+            challengerPort = 3128,
+            assignedConfig = proxyA.copy(username = "", password = ""),
+            attemptNumber = 1
+        )
+        assertTrue(noCreds is ExperimentalProxyRoutingPolicy.AuthDecision.Cancel)
+
+        // Exceeding bounded attempt limit cancels cleanly
         val retryExceeded = ExperimentalProxyRoutingPolicy.evaluateAuthChallenge(
             isProxyChallenge = true,
             challengerHost = "proxy-a.internal",
@@ -234,43 +329,120 @@ class ExperimentalProxyRoutingPolicyTest {
     }
 
     @Test
-    fun syncPayloadPreservesIndependentSessionRoutesAndRedactsPasswordsInLogs() {
+    fun telemetryUrlSanitizationStripsQueryFragmentsUserinfoAndInternalSchemes() {
+        assertEquals(
+            "https://api.example.com/v1/profile?[REDACTED]",
+            ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry(
+                "https://alice:SuperSecret99@api.example.com/v1/profile?token=abc123&session=xyz#frag-secret"
+            )
+        )
+        assertEquals(
+            "http://10.0.0.5:8080/check",
+            ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry("http://user:pass@10.0.0.5:8080/check")
+        )
+        assertEquals(
+            "https://example.org/page?[REDACTED]",
+            ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry("https://example.org/page#access_token=secret")
+        )
+        assertEquals(
+            "moz-extension://[internal]",
+            ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry("moz-extension://1234-abcd/handshake.html?nonce=secret")
+        )
+        assertEquals(
+            "about://[internal]",
+            ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry("about:blank")
+        )
+        assertEquals("", ExperimentalProxyRoutingPolicy.sanitizeUrlForTelemetry("   "))
+    }
+
+    @Test
+    fun credentialRedactionStripsPasswordsUsernamesAndAuthHeaders() {
+        val proxyA = ExperimentalProxyConfig(
+            protocol = ExperimentalProxyProtocol.HTTP,
+            host = "10.0.0.10",
+            port = 8080,
+            username = "proxyAlice",
+            password = "SUPER_SECRET_PASSWORD_A"
+        )
+        val proxyB = ExperimentalProxyConfig(
+            protocol = ExperimentalProxyProtocol.SOCKS5,
+            host = "10.0.0.20",
+            port = 1080,
+            username = "proxyBob",
+            password = "SUPER_SECRET_PASSWORD_B",
+            remoteDns = true
+        )
+
+        // Neither password nor username should appear in redactedSummary() or toString()
+        assertFalse(proxyA.toString().contains("SUPER_SECRET_PASSWORD_A"))
+        assertFalse(proxyA.toString().contains("proxyAlice"))
+        assertFalse(proxyA.redactedSummary().contains("SUPER_SECRET_PASSWORD_A"))
+        assertFalse(proxyA.redactedSummary().contains("proxyAlice"))
+        assertTrue(proxyA.redactedSummary().contains("[auth]"))
+
+        val rawLog = "407 error for proxyAlice / SUPER_SECRET_PASSWORD_A; " +
+            "Proxy-Authorization: Basic dXNlcjpwYXNz, Authorization: Bearer secretToken123 " +
+            "and proxyBob SUPER_SECRET_PASSWORD_B"
+        val sanitized = ExperimentalProxyRoutingPolicy.redactSecrets(rawLog, listOf(proxyA, proxyB))
+
+        assertFalse(sanitized.contains("SUPER_SECRET_PASSWORD_A"))
+        assertFalse(sanitized.contains("SUPER_SECRET_PASSWORD_B"))
+        assertFalse(sanitized.contains("proxyAlice"))
+        assertFalse(sanitized.contains("proxyBob"))
+        assertFalse(sanitized.contains("dXNlcjpwYXNz"))
+        assertFalse(sanitized.contains("secretToken123"))
+        assertTrue(sanitized.contains("***REDACTED***"))
+        assertTrue(sanitized.contains("***USER***"))
+    }
+
+    @Test
+    fun handshakePayloadUriSyncPayloadAndDebugYamlBuildersAreDeterministic() {
+        val register = ExperimentalProxyRoutingPolicy.buildRegisterHandshakePayload(
+            slot = ExperimentalSessionSlot.SESSION_A,
+            nonce = "nonce-123"
+        )
+        assertEquals("register_handshake", register.getString("command"))
+        assertEquals("session_a", register.getString("sessionId"))
+        assertEquals("ample_poc_session_a", register.getString("contextId"))
+        assertEquals("nonce-123", register.getString("nonce"))
+
+        val uri = ExperimentalProxyRoutingPolicy.buildHandshakeUri(
+            handshakeBaseUrl = "moz-extension://ext-uuid/handshake.html",
+            slot = ExperimentalSessionSlot.SESSION_B,
+            nonce = "nonce-456"
+        )
+        assertEquals(
+            "moz-extension://ext-uuid/handshake.html?nonce=nonce-456&session=session_b",
+            uri
+        )
+
         val proxyA = ExperimentalProxyConfig(
             protocol = ExperimentalProxyProtocol.HTTP,
             host = "10.0.0.10",
             port = 8080,
             username = "uA",
-            password = "SUPER_SECRET_A"
+            password = "pA"
         )
         val proxyB = ExperimentalProxyConfig(
             protocol = ExperimentalProxyProtocol.SOCKS5,
             host = "10.0.0.20",
             port = 1080,
             username = "uB",
-            password = "SUPER_SECRET_B",
+            password = "pB",
             remoteDns = true
         )
-
-        // Password must never appear in toString(), redactedSummary(), or redactSecrets()
-        assertFalse(proxyA.toString().contains("SUPER_SECRET_A"))
-        assertFalse(proxyA.redactedSummary().contains("SUPER_SECRET_A"))
-        assertFalse(
-            ExperimentalProxyRoutingPolicy.redactSecrets(
-                "Error with SUPER_SECRET_A and SUPER_SECRET_B",
-                listOf(proxyA, proxyB)
-            ).contains("SUPER_SECRET")
-        )
-
         val sessions = mapOf(
             ExperimentalSessionSlot.SESSION_A to ExperimentalSessionState(
                 slot = ExperimentalSessionSlot.SESSION_A,
                 isOpen = true,
+                handshakeState = ExperimentalHandshakeState.BOUND,
                 boundTabId = 11,
                 assignedProxy = proxyA
             ),
             ExperimentalSessionSlot.SESSION_B to ExperimentalSessionState(
                 slot = ExperimentalSessionSlot.SESSION_B,
                 isOpen = true,
+                handshakeState = ExperimentalHandshakeState.BOUND,
                 boundTabId = 22,
                 assignedProxy = proxyB
             )
@@ -282,25 +454,14 @@ class ExperimentalProxyRoutingPolicyTest {
         )
         assertEquals("sync_routes", payload.getString("command"))
         assertTrue(payload.getBoolean("globalFailClosedForUnmapped"))
-
         val routes = payload.getJSONArray("routes")
         assertEquals(2, routes.length())
-        val first = routes.getJSONObject(0)
-        val second = routes.getJSONObject(1)
-        assertEquals("session_a", first.getString("sessionId"))
-        assertEquals("ample_poc_session_a", first.getString("contextId"))
-        assertEquals(11, first.getInt("tabId"))
-        assertEquals("HTTP", first.getString("protocol"))
-        assertEquals("10.0.0.10", first.getString("host"))
-
-        assertEquals("session_b", second.getString("sessionId"))
-        assertEquals("ample_poc_session_b", second.getString("contextId"))
-        assertEquals(22, second.getInt("tabId"))
-        assertEquals("SOCKS5", second.getString("protocol"))
-        assertEquals("10.0.0.20", second.getString("host"))
-        assertTrue(second.getBoolean("remoteDns"))
+        assertEquals("session_a", routes.getJSONObject(0).getString("sessionId"))
+        assertEquals("session_b", routes.getJSONObject(1).getString("sessionId"))
+        assertTrue(routes.getJSONObject(1).getBoolean("remoteDns"))
 
         val yaml = ExperimentalProxyRoutingPolicy.buildGeckoConfigYaml(disableWebRtcCompletely = false)
+        assertTrue(yaml.contains("debuggable builds only"))
         assertTrue(yaml.contains("network.proxy.socks_remote_dns: true"))
         assertTrue(yaml.contains("media.peerconnection.ice.proxy_only: true"))
     }
