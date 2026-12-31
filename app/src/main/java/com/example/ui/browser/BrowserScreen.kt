@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -27,7 +29,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
@@ -54,6 +55,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -63,11 +65,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -139,14 +145,11 @@ fun BrowserScreen(
                     canGoForward = activeRuntime?.canGoForward == true,
                     isLoading = activeRuntime?.isLoading == true,
                     hasActiveTab = currentData.activeTab != null,
-                    tabCount = currentData.tabs.size,
                     onBack = viewModel::goBack,
                     onForward = viewModel::goForward,
                     onReloadOrStop = {
                         if (activeRuntime?.isLoading == true) viewModel.stopLoading() else viewModel.reload()
-                    },
-                    onNewTab = { viewModel.createNewTab() },
-                    onOpenTabs = { showTabSwitcher = true }
+                    }
                 )
             }
         }
@@ -167,14 +170,11 @@ fun BrowserScreen(
                     val activeTab = data.activeTab
                     val runtime = data.activeTabRuntime
                     val isIsolated = data.storageStatus == ProfileStorageStatus.ISOLATED_STORAGE
-                    val statusTint = when (data.storageStatus) {
-                        ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondary
-                        ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiary
-                        ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
-                    }
 
                     BrowserTopAddressBar(
+                        activeTabId = activeTab?.id,
                         sessionName = data.session.name,
+                        storageStatus = data.storageStatus,
                         currentUrl = runtime?.currentUrl ?: activeTab?.url.orEmpty(),
                         isSecureHttps = runtime?.isSecureHttps == true,
                         hasSslError = runtime?.error is BrowserError.SslError,
@@ -213,13 +213,32 @@ fun BrowserScreen(
                         }
                     )
 
-                    // Loading progress indicator
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    // Compact horizontally scrollable top tab strip directly below the address bar
+                    BrowserTopTabStrip(
+                        tabs = data.tabs,
+                        activeTabId = activeTab?.id,
+                        activeRuntimeTitle = runtime?.title,
+                        isActiveTabLoading = runtime?.isLoading == true,
+                        onSelectTab = { tabId ->
+                            focusManager.clearFocus()
+                            viewModel.switchTab(tabId)
+                        },
+                        onCloseTab = viewModel::closeTab,
+                        onNewTab = {
+                            focusManager.clearFocus()
+                            viewModel.createNewTab()
+                        }
+                    )
+
+                    // Loading progress bar or crisp divider directly above the web viewport
                     if (runtime != null && runtime.isLoading) {
                         LinearProgressIndicator(
                             progress = { (runtime.progress / 100f).coerceIn(0.05f, 1f) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(2.5.dp)
+                                .height(2.dp)
                                 .testTag("browser_loading_progress"),
                             color = MaterialTheme.colorScheme.primary,
                             trackColor = MaterialTheme.colorScheme.surfaceVariant
@@ -228,40 +247,7 @@ fun BrowserScreen(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
 
-                    // Honest profile storage status bar (tappable for details & cleanup)
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showStorageInfo = true }
-                            .testTag("browser_storage_status_bar"),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "${data.session.name} · ${runtime?.title ?: "No Active Tab"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = data.storageStatus.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = statusTint,
-                                modifier = Modifier.testTag("browser_storage_badge")
-                            )
-                        }
-                    }
-
-                    // Main Viewport area
+                    // Main embedded browser viewport occupying the remaining screen area
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -437,7 +423,9 @@ private fun BrowserViewportContainer(
 
 @Composable
 private fun BrowserTopAddressBar(
+    activeTabId: Long?,
     sessionName: String,
+    storageStatus: ProfileStorageStatus,
     currentUrl: String,
     isSecureHttps: Boolean,
     hasSslError: Boolean,
@@ -457,7 +445,7 @@ private fun BrowserTopAddressBar(
     onShowStorageInfo: () -> Unit,
     onRequestCloseAll: () -> Unit
 ) {
-    var addressInput by remember(currentUrl) { mutableStateOf(currentUrl) }
+    var addressInput by remember(activeTabId, currentUrl) { mutableStateOf(currentUrl) }
 
     Column(
         modifier = Modifier
@@ -467,7 +455,7 @@ private fun BrowserTopAddressBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 6.dp),
+                .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
@@ -484,14 +472,14 @@ private fun BrowserTopAddressBar(
             Surface(
                 modifier = Modifier
                     .weight(1f)
-                    .height(44.dp),
+                    .height(40.dp),
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.background,
                 border = BorderStroke(
                     width = 1.dp,
                     color = when {
                         addressError != null || hasSslError -> MaterialTheme.colorScheme.error
-                        isSecureHttps -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                        isSecureHttps -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
                         else -> MaterialTheme.colorScheme.outline
                     }
                 )
@@ -499,7 +487,7 @@ private fun BrowserTopAddressBar(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 10.dp),
+                        .padding(start = 10.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -518,7 +506,7 @@ private fun BrowserTopAddressBar(
                             isSecureHttps -> MaterialTheme.colorScheme.secondary
                             else -> MaterialTheme.colorScheme.tertiary
                         },
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     BasicTextField(
@@ -571,6 +559,14 @@ private fun BrowserTopAddressBar(
                 }
             }
 
+            Spacer(modifier = Modifier.width(4.dp))
+
+            CompactProfilePill(
+                sessionName = sessionName,
+                storageStatus = storageStatus,
+                onClick = onShowStorageInfo
+            )
+
             Box {
                 IconButton(
                     onClick = onOpenOverflow,
@@ -587,7 +583,12 @@ private fun BrowserTopAddressBar(
                     onDismissRequest = onDismissOverflow
                 ) {
                     DropdownMenuItem(
-                        text = { Text("Session: $sessionName ($tabCount tabs)") },
+                        text = { Text(stringResource(R.string.browser_profile_info_menu)) },
+                        leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null) },
+                        onClick = onShowStorageInfo
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.browser_all_tabs_menu, tabCount)) },
                         leadingIcon = { Icon(Icons.Outlined.Tab, contentDescription = null) },
                         onClick = {
                             onDismissOverflow()
@@ -612,11 +613,6 @@ private fun BrowserTopAddressBar(
                             onClick = onRequestClearSharedData
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text("Profile Storage Info") },
-                        leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null) },
-                        onClick = onShowStorageInfo
-                    )
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -652,20 +648,73 @@ private fun BrowserTopAddressBar(
 }
 
 @Composable
+private fun CompactProfilePill(
+    sessionName: String,
+    storageStatus: ProfileStorageStatus,
+    onClick: () -> Unit
+) {
+    val statusDotColor = when (storageStatus) {
+        ProfileStorageStatus.ISOLATED_STORAGE -> MaterialTheme.colorScheme.secondary
+        ProfileStorageStatus.SHARED_STORAGE -> MaterialTheme.colorScheme.tertiary
+        ProfileStorageStatus.UNSUPPORTED -> MaterialTheme.colorScheme.error
+    }
+    val accessibilityLabel = stringResource(
+        R.string.cd_browser_profile_info,
+        sessionName,
+        storageStatus.label
+    )
+
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .semantics { contentDescription = accessibilityLabel }
+            .clickable(role = Role.Button, onClick = onClick)
+            .testTag("browser_profile_pill"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier.widthIn(max = 98.dp),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor)
+                )
+                Text(
+                    text = sessionName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun BrowserBottomControlBar(
     canGoBack: Boolean,
     canGoForward: Boolean,
     isLoading: Boolean,
     hasActiveTab: Boolean,
-    tabCount: Int,
     onBack: () -> Unit,
     onForward: () -> Unit,
-    onReloadOrStop: () -> Unit,
-    onNewTab: () -> Unit,
-    onOpenTabs: () -> Unit
+    onReloadOrStop: () -> Unit
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("browser_bottom_bar"),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
@@ -673,7 +722,7 @@ private fun BrowserBottomControlBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 16.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -710,32 +759,6 @@ private fun BrowserBottomControlBar(
                         stringResource(R.string.cd_browser_reload)
                     }
                 )
-            }
-            IconButton(
-                onClick = onNewTab,
-                modifier = Modifier.testTag("browser_new_tab_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = stringResource(R.string.cd_browser_new_tab)
-                )
-            }
-            IconButton(
-                onClick = onOpenTabs,
-                modifier = Modifier.testTag("browser_tabs_button")
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-                ) {
-                    Text(
-                        text = tabCount.coerceAtMost(99).toString(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
             }
         }
     }

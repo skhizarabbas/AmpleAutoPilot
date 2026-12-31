@@ -108,6 +108,10 @@
     <string name="cd_browser_tabs">Switch tabs</string>
     <string name="cd_browser_menu">Browser options</string>
     <string name="cd_browser_exit">Return to sessions</string>
+    <string name="cd_browser_close_tab">Close tab %1$s</string>
+    <string name="cd_browser_profile_info">Profile %1$s, %2$s. Tap for profile details</string>
+    <string name="browser_all_tabs_menu">All Tabs (%1$d)</string>
+    <string name="browser_profile_info_menu">Profile &amp; Storage Info</string>
 
     <!-- Phase 3 Profile Isolation -->
     <string name="storage_status_isolated">Isolated Storage</string>

@@ -189,11 +189,16 @@ class RoomSessionRepository(
     override suspend fun closeTabAndSelectNext(sessionId: Long, tabId: Long): Long? {
         val existing = tabDao.getTabsForSessionOnce(sessionId)
         val index = existing.indexOfFirst { it.id == tabId }
+        val sessionActiveId = sessionDao.getById(sessionId)?.activeTabId
+        val currentActiveId = sessionActiveId?.takeIf { id -> existing.any { it.id == id } }
+            ?: existing.firstOrNull { it.isActive }?.id
         tabDao.deleteById(tabId)
 
         val remaining = existing.filterNot { it.id == tabId }
         val nextActiveId = when {
             remaining.isEmpty() -> null
+            currentActiveId != null && currentActiveId != tabId && remaining.any { it.id == currentActiveId } ->
+                currentActiveId
             index <= 0 -> remaining.first().id
             index >= remaining.size -> remaining.last().id
             else -> remaining[index].id
