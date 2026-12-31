@@ -1,4 +1,4 @@
-name: Android Debug APK
+name: Android ARM64 Debug APK
 
 on:
   push:
@@ -8,32 +8,78 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-debug-apk:
-    name: Test & Build Debug APK
+  build-arm64-debug-apk:
+    name: Test & Build ARM64 Debug APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      # Robolectric 4.16.1 + Android SDK 36 (API 36) explicitly requires Java 21
+      # (DefaultSdkProvider.java:170 throws UnsupportedOperationException on JDK 17).
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit and Room database tests
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Run JavaScript WebExtension router tests
+        run: node --test app/src/test/js/experimental_gecko_proxy_ext/background.test.mjs
+
+      - name: Run Android unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Assemble Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+      - name: Materialize debug keystore for debugConfig signing
+        run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 --decode debug.keystore.base64 > debug.keystore
+          fi
 
-      - name: Upload Debug APK artifact
+      - name: Assemble ARM64-only Debug APK
+        run: ./gradlew :app:assembleDebugArm64 --stacktrace
+
+      - name: Verify ARM64-only APK ABI contents
+        run: |
+          python3 - <<'EOF'
+          import glob, os, sys, zipfile
+
+          apks = sorted(glob.glob("app/build/outputs/apk/debugArm64/*.apk"))
+          if not apks:
+              print("ERROR: No APK found under app/build/outputs/apk/debugArm64/", file=sys.stderr)
+              sys.exit(1)
+
+          apk_path = apks[0]
+          size_bytes = os.path.getsize(apk_path)
+          print(f"Verified APK: {apk_path} ({size_bytes} bytes / {size_bytes / (1024 * 1024):.2f} MiB)")
+
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              lib_entries = [n for n in zf.namelist() if n.startswith("lib/")]
+              abis = sorted({n.split("/")[1] for n in lib_entries if len(n.split("/")) >= 3})
+              print(f"ABIs present: {abis}")
+              if abis != ["arm64-v8a"]:
+                  print(f"ERROR: Expected ONLY ['arm64-v8a'], found {abis}", file=sys.stderr)
+                  sys.exit(1)
+              if "lib/arm64-v8a/libxul.so" not in lib_entries:
+                  print("ERROR: Required GeckoView library lib/arm64-v8a/libxul.so is missing", file=sys.stderr)
+                  sys.exit(1)
+              print(f"Verified {len(lib_entries)} arm64-v8a native libraries (including libxul.so).")
+          EOF
+
+      - name: Upload ARM64 Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ample-autopilot-phase1-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: ample-autopilot-arm64-debug-apk
+          path: app/build/outputs/apk/debugArm64/*.apk
           if-no-files-found: error
