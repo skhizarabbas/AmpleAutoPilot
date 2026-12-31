@@ -60,7 +60,11 @@ class NoProxyVerificationSuiteTest {
     private class SimulatedDeviceBridge(
         private val scheduler: ImmediateTimeoutScheduler,
         private val simulateCrossSessionStorageLeak: Boolean = false,
-        private val simulatePortConnectFailure: Boolean = false
+        private val simulatePortConnectFailure: Boolean = false,
+        private val failDisconnectCommand: Boolean = false,
+        private val ignoreDisconnectCommand: Boolean = false,
+        private val disableReconnectAfterDisconnect: Boolean = false,
+        private val failRebindSlotAfterReconnect: ExperimentalSessionSlot? = null
     ) : GeckoBackendBridge {
 
         var callbacks: GeckoBackendBridge.Callbacks? = null
@@ -69,6 +73,7 @@ class NoProxyVerificationSuiteTest {
         private val boundSessionByTabId = mutableMapOf<Int, String>()
         private var nextTabId = 100
         private var portConnected = false
+        private var hasReconnectedOnce = false
         private var authorizedLoopbackPort = 0
 
         // Per-contextId simulated browser cookie & localStorage jars
@@ -120,16 +125,23 @@ class NoProxyVerificationSuiteTest {
                     authorizedLoopbackPort = command.optInt("port", 0)
                 }
                 "disconnect_port_for_test" -> {
+                    if (failDisconnectCommand) {
+                        return false
+                    }
+                    if (ignoreDisconnectCommand) {
+                        return true
+                    }
                     val reconnectAfterMs = command.optLong("reconnectAfterMs", 0L)
                     portConnected = false
                     pendingNonces.clear()
                     boundSessionByTabId.clear()
                     authorizedLoopbackPort = 0
                     callbacks?.onNativePortConnected(false)
-                    if (reconnectAfterMs > 0L) {
+                    if (!disableReconnectAfterDisconnect && reconnectAfterMs > 0L) {
                         Thread {
                             Thread.sleep(reconnectAfterMs.coerceAtMost(80L))
                             portConnected = true
+                            hasReconnectedOnce = true
                             callbacks?.onNativePortConnected(true)
                         }.start()
                     }
@@ -151,6 +163,18 @@ class NoProxyVerificationSuiteTest {
                 val nonce = params["nonce"].orEmpty()
                 val senderTabId = tabIdBySlot[slot] ?: -1
                 val expectedNonce = pendingNonces[claimedSessionId]
+
+                if (hasReconnectedOnce && failRebindSlotAfterReconnect?.sessionId == claimedSessionId) {
+                    callbacks?.onTelemetryMessage(
+                        JSONObject().apply {
+                            put("type", "session_handshake_rejected")
+                            put("sessionId", claimedSessionId)
+                            put("tabId", senderTabId)
+                            put("detail", "Simulated post-reconnect handshake failure for $claimedSessionId")
+                        }
+                    )
+                    return Result.success(Unit)
+                }
 
                 if (expectedNonce == null || expectedNonce != nonce) {
                     callbacks?.onTelemetryMessage(
@@ -481,5 +505,187 @@ class NoProxyVerificationSuiteTest {
         val check1 = runner.state.value.checks.getValue(NoProxyCheckId.HANDSHAKE_SESSION_A)
         assertEquals(VerificationStatus.FAIL, check1.status)
         assertTrue(check1.failureExplanation.orEmpty().contains("WebExtension proxy router did not connect"))
+    }
+
+    @Test
+    fun check12FailsWhenDisconnectTriggerFailsWhilePortRemainsConnected() = runBlocking {
+        val scheduler = ImmediateTimeoutScheduler()
+        val bridge = SimulatedDeviceBridge(
+            scheduler = scheduler,
+            failDisconnectCommand = true
+        )
+        val engine = GeckoViewPocEngineImpl(
+            backend = bridge,
+            timeoutScheduler = scheduler,
+            clockMillis = { 1_700_000_000_000L }
+        )
+        val runner = NoProxyVerificationRunner(
+            engine = engine,
+            scope = this,
+            ioDispatcher = Dispatchers.IO,
+            clockMillis = { 1_700_000_000_000L },
+            pollTimeoutMs = 200L,
+            pollIntervalMs = 10L,
+            reconnectAfterMs = 40L
+        )
+
+        runner.executeLifecycleAndFailClosedStage()
+
+        // Native port remained connected the entire time; Check 12 MUST NOT report a false PASS
+        assertTrue(engine.runtimeDiagnostics.value.nativePortConnected)
+        val check11 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD)
+        val check12 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_RECONNECT_RECOVERY)
+        assertEquals(VerificationStatus.FAIL, check11.status)
+        assertEquals(VerificationStatus.FAIL, check12.status)
+        assertTrue(
+            "Expected Check 12 to explain disconnect was not confirmed: ${check12.failureExplanation}",
+            check12.failureExplanation.orEmpty().contains("disconnect was not confirmed", ignoreCase = true)
+        )
+        assertTrue(check12.failureExplanation.orEmpty().contains("disconnect trigger failed", ignoreCase = true))
+    }
+
+    @Test
+    fun check12FailsWhenDisconnectIsNeverObservedWhilePortRemainsConnected() = runBlocking {
+        val scheduler = ImmediateTimeoutScheduler()
+        val bridge = SimulatedDeviceBridge(
+            scheduler = scheduler,
+            ignoreDisconnectCommand = true
+        )
+        val engine = GeckoViewPocEngineImpl(
+            backend = bridge,
+            timeoutScheduler = scheduler,
+            clockMillis = { 1_700_000_000_000L }
+        )
+        val runner = NoProxyVerificationRunner(
+            engine = engine,
+            scope = this,
+            ioDispatcher = Dispatchers.IO,
+            clockMillis = { 1_700_000_000_000L },
+            pollTimeoutMs = 150L,
+            pollIntervalMs = 10L,
+            reconnectAfterMs = 40L
+        )
+
+        runner.executeLifecycleAndFailClosedStage()
+
+        // Disconnect command was posted, but nativePortConnected never transitioned to false
+        assertTrue(engine.runtimeDiagnostics.value.nativePortConnected)
+        val check11 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD)
+        val check12 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_RECONNECT_RECOVERY)
+        assertEquals(VerificationStatus.FAIL, check11.status)
+        assertEquals(VerificationStatus.FAIL, check12.status)
+        assertTrue(check12.failureExplanation.orEmpty().contains("disconnect was not confirmed", ignoreCase = true))
+        assertTrue(check12.failureExplanation.orEmpty().contains("never observed disconnected", ignoreCase = true))
+    }
+
+    @Test
+    fun check12FailsWithTimeoutReasonWhenDisconnectOccursButReconnectNeverHappens() = runBlocking {
+        val scheduler = ImmediateTimeoutScheduler()
+        val bridge = SimulatedDeviceBridge(
+            scheduler = scheduler,
+            disableReconnectAfterDisconnect = true
+        )
+        val engine = GeckoViewPocEngineImpl(
+            backend = bridge,
+            timeoutScheduler = scheduler,
+            clockMillis = { 1_700_000_000_000L }
+        )
+        val runner = NoProxyVerificationRunner(
+            engine = engine,
+            scope = this,
+            ioDispatcher = Dispatchers.IO,
+            clockMillis = { 1_700_000_000_000L },
+            pollTimeoutMs = 150L,
+            pollIntervalMs = 10L,
+            reconnectAfterMs = 40L
+        )
+
+        runner.executeLifecycleAndFailClosedStage()
+
+        assertFalse(engine.runtimeDiagnostics.value.nativePortConnected)
+        val check11 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD)
+        val check12 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_RECONNECT_RECOVERY)
+        assertEquals(VerificationStatus.PASS, check11.status)
+        assertEquals(VerificationStatus.FAIL, check12.status)
+        assertTrue(check12.failureExplanation.orEmpty().contains("reconnection timed out", ignoreCase = true))
+    }
+
+    @Test
+    fun check12FailsWhenReconnectOccursButOneSessionFailsToRebind() = runBlocking {
+        val scheduler = ImmediateTimeoutScheduler()
+        val bridge = SimulatedDeviceBridge(
+            scheduler = scheduler,
+            failRebindSlotAfterReconnect = ExperimentalSessionSlot.SESSION_B
+        )
+        val engine = GeckoViewPocEngineImpl(
+            backend = bridge,
+            timeoutScheduler = scheduler,
+            clockMillis = { 1_700_000_000_000L }
+        )
+        val runner = NoProxyVerificationRunner(
+            engine = engine,
+            scope = this,
+            ioDispatcher = Dispatchers.IO,
+            clockMillis = { 1_700_000_000_000L },
+            pollTimeoutMs = 200L,
+            pollIntervalMs = 10L,
+            reconnectAfterMs = 30L
+        )
+
+        runner.executeLifecycleAndFailClosedStage()
+
+        assertTrue(engine.runtimeDiagnostics.value.nativePortConnected)
+        assertEquals(
+            ExperimentalHandshakeState.BOUND,
+            engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A).handshakeState
+        )
+        assertEquals(
+            ExperimentalHandshakeState.FAILED,
+            engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B).handshakeState
+        )
+        val check11 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD)
+        val check12 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_RECONNECT_RECOVERY)
+        assertEquals(VerificationStatus.PASS, check11.status)
+        assertEquals(VerificationStatus.FAIL, check12.status)
+        assertTrue(check12.failureExplanation.orEmpty().contains("Session B failed to re-bind", ignoreCase = true))
+    }
+
+    @Test
+    fun check12PassesOnlyAfterConfirmedDisconnectReconnectAndDistinctNonNegativeTabRebind() = runBlocking {
+        val scheduler = ImmediateTimeoutScheduler()
+        val bridge = SimulatedDeviceBridge(scheduler = scheduler)
+        val engine = GeckoViewPocEngineImpl(
+            backend = bridge,
+            timeoutScheduler = scheduler,
+            clockMillis = { 1_700_000_000_000L }
+        )
+        val runner = NoProxyVerificationRunner(
+            engine = engine,
+            scope = this,
+            ioDispatcher = Dispatchers.IO,
+            clockMillis = { 1_700_000_000_000L },
+            pollTimeoutMs = 1_500L,
+            pollIntervalMs = 10L,
+            reconnectAfterMs = 30L
+        )
+
+        runner.executeLifecycleAndFailClosedStage()
+
+        val check11 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD)
+        val check12 = runner.state.value.checks.getValue(NoProxyCheckId.ROUTER_RECONNECT_RECOVERY)
+        assertEquals(VerificationStatus.PASS, check11.status)
+        assertEquals(VerificationStatus.PASS, check12.status)
+        assertNull(check12.failureExplanation)
+        assertTrue(check12.observedSummary.contains("connected -> disconnected -> reconnected"))
+
+        val stateA = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_A)
+        val stateB = engine.sessions.value.getValue(ExperimentalSessionSlot.SESSION_B)
+        assertEquals(ExperimentalHandshakeState.BOUND, stateA.handshakeState)
+        assertEquals(ExperimentalHandshakeState.BOUND, stateB.handshakeState)
+        assertNotNull(stateA.boundTabId)
+        assertNotNull(stateB.boundTabId)
+        assertTrue(stateA.boundTabId!! >= 0)
+        assertTrue(stateB.boundTabId!! >= 0)
+        assertTrue(stateA.boundTabId != stateB.boundTabId)
     }
 }

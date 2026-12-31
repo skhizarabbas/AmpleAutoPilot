@@ -317,6 +317,33 @@ No proxy server, no VPN, and no internet connection are required for these check
 6. **If Any Check Shows `FAIL`:**
    - Read the red **`Failure:`** line right under that check and take a screenshot (no cookies or passwords are ever shown on screen).
 
+### 8.5 Phase 4B.2.1 — Router Reconnect False-PASS Fix (`Check 12: ROUTER_RECONNECT_RECOVERY`)
+
+#### Confirmed Issue & Exact Fix
+- **Root Cause (Phase 4B.2):** `runCheck12RouterReconnectRecovery(disconnectTriggered: Boolean)` previously checked `if (!disconnectTriggered && !engine.runtimeDiagnostics.value.nativePortConnected)`. If `triggerSimulatedRouterDisconnect()` failed or the native port never actually disconnected, `nativePortConnected` remained `true` from the initial connected state—causing Check 12 to bypass the guard, immediately treat the untouched connected state as a reconnect, and report a **false PASS**.
+- **Fix in `NoProxyVerificationRunner.kt`:**
+  1. Introduced `RouterDisconnectTransitionEvidence(initiallyConnected, disconnectTriggered, disconnectObserved, failureReason)` returned by Check 11 (`runCheck11RouterDisconnectBlocksNavAndReload`) with `isConfirmedDisconnect = initiallyConnected && disconnectTriggered && disconnectObserved`.
+  2. Check 12 (`runCheck12RouterReconnectRecovery`) now **unconditionally fails** whenever `!disconnectEvidence.isConfirmedDisconnect`—explicitly reporting that reconnect could not be verified because disconnect was not confirmed (distinguishing initial-connection precondition failure, disconnect trigger failure, and disconnect-not-observed), and **never** treating an initially connected port as a reconnect success.
+  3. Only after a confirmed `connected → disconnect triggered → disconnected` transition does Check 12 wait for `nativePortConnected == true` (failing with an accurate reconnection timeout message if it does not reconnect), retry both handshakes, and require **both** Session A and Session B to re-bind to `BOUND` with **distinct non-negative `tabId`s** (`tabA >= 0 && tabB >= 0 && tabA != tabB`), reporting specific failure details if either session fails to re-bind.
+
+#### Actual Executed Verification Results (Phase 4B.2.1)
+> **Honest Scope Reminder:** These automated Node.js and JVM/Robolectric tests do **not** execute native GeckoView (`libxul.so`) on physical Redmi Note 14 hardware. They verify JavaScript router logic and Kotlin runner state transitions only.
+
+1. **JavaScript WebExtension Router Tests (`node --test app/src/test/js/experimental_gecko_proxy_ext/background.test.mjs`)**
+   - **Result:** **PASS** — **21/21 passed, 0 failed, 0 skipped** (`238.21 ms`, exit code `0`).
+2. **Android Unit & Robolectric Tests (`./gradlew :app:testDebugUnitTest`)**
+   - **Result:** **PASS** (`BUILD SUCCESSFUL in 44s` combined with `:app:assembleDebug`, exit code `0`).
+   - **Total:** **74/74 passed, 0 failed, 0 errors, 0 skipped** across 14 suites:
+     - **Production Phase 1–3.1 suites:** **43/43 passed** (unchanged, zero regressions).
+     - **Experimental Phase 4B–4B.2.1 suites:** **31/31 passed**:
+       - `com.example.experimental.geckoview.ExperimentalProxyRoutingPolicyTest`: 13/13
+       - `com.example.experimental.geckoview.GeckoViewPocEngineLifecycleTest`: 8/8
+       - `com.example.experimental.geckoview.NoProxyVerificationSuiteTest`: **10/10** *(5 Phase 4B.2 tests + 5 new Phase 4B.2.1 tests: disconnect trigger failure while port stays connected → FAIL; disconnect never observed → FAIL; disconnect observed but reconnect times out → FAIL; reconnect observed but Session B fails to re-bind → FAIL; full `connected → disconnected → reconnected` with distinct non-negative `tabId`s → PASS)*.
+3. **Debug APK Build (`./gradlew :app:assembleDebug`)**
+   - **Result:** **PASS** (`BUILD SUCCESSFUL`, exit code `0`).
+   - **Output Artifact:** `app/build/outputs/apk/debug/app-debug.apk`
+   - **Exact Measured Size:** **`717,724,896 bytes`** (**684.48 MiB** universal 4-ABI debug APK).
+
 ---
 
 ## 9. Tests Still Requiring Live HTTP/HTTPS & SOCKS5 Proxies (NOT Verified by Phase 4B.2)
@@ -334,11 +361,11 @@ Phase 4B.2 verifies local runtime mechanics only. The following critical tests *
 
 ## 10. Overall Audit Recommendation: **CONDITIONAL GO**
 
-- **Verdict:** **CONDITIONAL GO** (unchanged) — Phase 4B.2 equips the hardened Phase 4B.1.3 PoC with a safe, privacy-preserving, one-tap no-proxy physical-device verification suite for **Redmi Note 14 (`24117RN76G`, Android 16 / HyperOS)** without modifying any production browser or storage code.
+- **Verdict:** **CONDITIONAL GO** (unchanged) — Phase 4B.2.1 eliminates the Check 12 router-reconnect false-PASS condition so the Phase 4B.2 no-proxy verification suite on **Redmi Note 14 (`24117RN76G`, Android 16 / HyperOS)** strictly enforces an observed `connected → disconnected → reconnected` transition without modifying any production browser or storage code.
 - **Do NOT proceed to Phase 4C yet.** Full GO for Phase 4C remains strictly gated on:
   1. **Passing Phase 4B.2 No-Proxy Verification** on physical Redmi Note 14 hardware (all 12 local checks + 2-minute HyperOS backgrounding check).
   2. **Passing All 6 Live-Proxy Tests in Section 9** on physical hardware with live HTTP/HTTPS and RFC 1929 SOCKS5 proxies and packet capture.
   3. **Explicit Approval to Raise `minSdk` from `24` to `26`:** Required so production can use a currently supported, security-patched GeckoView release (`162+`) instead of EOL GeckoView `143`.
-  4. **Explicit Approval of Packaging & Footprint Strategy:** Build and measure an Android App Bundle (`.aab`) or per-ABI split before production sign-off rather than shipping the `684.32 MiB` universal debug APK.
+  4. **Explicit Approval of Packaging & Footprint Strategy:** Build and measure an Android App Bundle (`.aab`) or per-ABI split before production sign-off rather than shipping the `684.48 MiB` universal debug APK.
 - **If any gate fails or is declined:** Switch to **NO-GO on GeckoView** and keep the production WebView engine intact.
 

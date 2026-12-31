@@ -676,12 +676,22 @@ class NoProxyVerificationRunner internal constructor(
     // Stage 3: Lifecycle & Fail-Closed Protection
     // -------------------------------------------------------------------------
 
+    internal data class RouterDisconnectTransitionEvidence(
+        val initiallyConnected: Boolean,
+        val disconnectTriggered: Boolean,
+        val disconnectObserved: Boolean,
+        val failureReason: String? = null
+    ) {
+        val isConfirmedDisconnect: Boolean
+            get() = initiallyConnected && disconnectTriggered && disconnectObserved
+    }
+
     internal suspend fun executeLifecycleAndFailClosedStage() {
         runCheck8LifecycleCreateDestroyReopen()
         runCheck9FailClosedBlockWithoutProxy()
         runCheck10InvalidExpiredNonceRejection()
-        val disconnectOk = runCheck11RouterDisconnectBlocksNavAndReload()
-        runCheck12RouterReconnectRecovery(disconnectTriggered = disconnectOk)
+        val disconnectEvidence = runCheck11RouterDisconnectBlocksNavAndReload()
+        runCheck12RouterReconnectRecovery(disconnectEvidence = disconnectEvidence)
     }
 
     private suspend fun runCheck8LifecycleCreateDestroyReopen() {
@@ -832,27 +842,40 @@ class NoProxyVerificationRunner internal constructor(
         }
     }
 
-    private suspend fun runCheck11RouterDisconnectBlocksNavAndReload(): Boolean {
+    private suspend fun runCheck11RouterDisconnectBlocksNavAndReload(): RouterDisconnectTransitionEvidence {
         markRunning(NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD, "Triggering real native port disconnect…")
         if (!ensureSessionOpenAndBound(ExperimentalSessionSlot.SESSION_A) ||
-            !ensureSessionOpenAndBound(ExperimentalSessionSlot.SESSION_B)
+            !ensureSessionOpenAndBound(ExperimentalSessionSlot.SESSION_B) ||
+            !engine.runtimeDiagnostics.value.nativePortConnected
         ) {
+            val reason = "Precondition failed: native port must be connected and both sessions must be BOUND before disconnect test."
             markFail(
                 id = NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD,
-                observed = "Sessions A & B not both BOUND.",
-                failure = "Precondition failed: both sessions must be bound before disconnect test."
+                observed = "nativePortConnected=${engine.runtimeDiagnostics.value.nativePortConnected}, Sessions A & B not both BOUND.",
+                failure = reason
             )
-            return false
+            return RouterDisconnectTransitionEvidence(
+                initiallyConnected = false,
+                disconnectTriggered = false,
+                disconnectObserved = false,
+                failureReason = reason
+            )
         }
 
         val disconnectResult = engine.triggerSimulatedRouterDisconnect(reconnectAfterMs = reconnectAfterMs)
         if (disconnectResult.isFailure) {
+            val reason = disconnectResult.exceptionOrNull()?.message ?: "Could not request port disconnect."
             markFail(
                 id = NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD,
-                observed = "triggerSimulatedRouterDisconnect() failed.",
-                failure = disconnectResult.exceptionOrNull()?.message ?: "Could not request port disconnect."
+                observed = "triggerSimulatedRouterDisconnect() failed (nativePortConnected=${engine.runtimeDiagnostics.value.nativePortConnected}).",
+                failure = reason
             )
-            return false
+            return RouterDisconnectTransitionEvidence(
+                initiallyConnected = true,
+                disconnectTriggered = false,
+                disconnectObserved = false,
+                failureReason = reason
+            )
         }
 
         val disconnected = awaitCondition {
@@ -864,12 +887,18 @@ class NoProxyVerificationRunner internal constructor(
                 b?.handshakeState == ExperimentalHandshakeState.FAILED && b.boundTabId == null
         }
         if (!disconnected) {
+            val reason = "Native port did not disconnect and invalidate bindings within ${pollTimeoutMs}ms."
             markFail(
                 id = NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD,
                 observed = "nativePortConnected=${engine.runtimeDiagnostics.value.nativePortConnected}",
-                failure = "Native port did not disconnect and invalidate bindings within ${pollTimeoutMs}ms."
+                failure = reason
             )
-            return false
+            return RouterDisconnectTransitionEvidence(
+                initiallyConnected = true,
+                disconnectTriggered = true,
+                disconnectObserved = false,
+                failureReason = reason
+            )
         }
 
         val baselineReloadBlocks = engine.telemetryEvents.value.count {
@@ -886,24 +915,45 @@ class NoProxyVerificationRunner internal constructor(
                 id = NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD,
                 observed = "Port disconnected -> bindings invalidated (A & B FAILED), loadUrl() refused, and reload() blocked fail-closed."
             )
-            return true
         } else {
             markFail(
                 id = NoProxyCheckId.ROUTER_DISCONNECT_BLOCKS_NAV_AND_RELOAD,
                 observed = "loadBlocked=${loadBlocked.isFailure}, reloadBlockedDelta=${afterReloadBlocks - baselineReloadBlocks}",
                 failure = "Either new loadUrl() or reload() was not blocked while router port was disconnected."
             )
-            return true
         }
+
+        // Disconnect transition itself was explicitly observed; Check 12 can proceed to verify recovery.
+        return RouterDisconnectTransitionEvidence(
+            initiallyConnected = true,
+            disconnectTriggered = true,
+            disconnectObserved = true
+        )
     }
 
-    private suspend fun runCheck12RouterReconnectRecovery(disconnectTriggered: Boolean) {
+    private suspend fun runCheck12RouterReconnectRecovery(
+        disconnectEvidence: RouterDisconnectTransitionEvidence
+    ) {
         markRunning(NoProxyCheckId.ROUTER_RECONNECT_RECOVERY, "Waiting for router port reconnect & re-handshake…")
-        if (!disconnectTriggered && !engine.runtimeDiagnostics.value.nativePortConnected) {
+
+        // Never treat an already-connected initial port state as a reconnect success.
+        if (!disconnectEvidence.isConfirmedDisconnect) {
+            val stageDetail = when {
+                !disconnectEvidence.initiallyConnected -> "native port was not initially connected with bound sessions"
+                !disconnectEvidence.disconnectTriggered -> "disconnect trigger failed"
+                else -> "native port was never observed disconnected"
+            }
+            val reason = buildString {
+                append("Reconnect could not be verified because disconnect was not confirmed ($stageDetail)")
+                if (!disconnectEvidence.failureReason.isNullOrBlank()) {
+                    append(": ${disconnectEvidence.failureReason}")
+                }
+                append(".")
+            }
             markFail(
                 id = NoProxyCheckId.ROUTER_RECONNECT_RECOVERY,
-                observed = "Router disconnected without scheduled reconnect.",
-                failure = "Disconnect step did not succeed."
+                observed = "initiallyConnected=${disconnectEvidence.initiallyConnected}, disconnectTriggered=${disconnectEvidence.disconnectTriggered}, disconnectObserved=${disconnectEvidence.disconnectObserved}, currentPortConnected=${engine.runtimeDiagnostics.value.nativePortConnected}",
+                failure = reason
             )
             return
         }
@@ -912,36 +962,55 @@ class NoProxyVerificationRunner internal constructor(
         if (!reconnected) {
             markFail(
                 id = NoProxyCheckId.ROUTER_RECONNECT_RECOVERY,
-                observed = "nativePortConnected=false after ${pollTimeoutMs}ms.",
-                failure = "WebExtension router port did not reconnect automatically."
+                observed = "Disconnect was confirmed, but nativePortConnected remained false after ${pollTimeoutMs}ms.",
+                failure = "Router disconnect was observed, but native port reconnection timed out after ${pollTimeoutMs}ms."
             )
             return
         }
 
-        engine.retrySessionHandshake(ExperimentalSessionSlot.SESSION_A)
-        engine.retrySessionHandshake(ExperimentalSessionSlot.SESSION_B)
+        val retryA = engine.retrySessionHandshake(ExperimentalSessionSlot.SESSION_A)
+        val retryB = engine.retrySessionHandshake(ExperimentalSessionSlot.SESSION_B)
 
         val bothRecovered = awaitCondition {
             val a = engine.sessions.value[ExperimentalSessionSlot.SESSION_A]
             val b = engine.sessions.value[ExperimentalSessionSlot.SESSION_B]
+            val tabA = a?.boundTabId
+            val tabB = b?.boundTabId
             a != null && b != null &&
                 a.handshakeState == ExperimentalHandshakeState.BOUND &&
                 b.handshakeState == ExperimentalHandshakeState.BOUND &&
-                a.boundTabId != null && b.boundTabId != null &&
-                a.boundTabId != b.boundTabId
+                tabA != null && tabA >= 0 &&
+                tabB != null && tabB >= 0 &&
+                tabA != tabB
         }
         val stateA = engine.sessions.value[ExperimentalSessionSlot.SESSION_A]
         val stateB = engine.sessions.value[ExperimentalSessionSlot.SESSION_B]
-        if (bothRecovered && stateA != null && stateB != null) {
+        val tabA = stateA?.boundTabId
+        val tabB = stateB?.boundTabId
+        if (bothRecovered && stateA != null && stateB != null && tabA != null && tabB != null) {
             markPass(
                 id = NoProxyCheckId.ROUTER_RECONNECT_RECOVERY,
-                observed = "Port reconnected -> both sessions recovered BOUND (Session A tabId=${stateA.boundTabId}, Session B tabId=${stateB.boundTabId})."
+                observed = "Confirmed connected -> disconnected -> reconnected transition; both sessions re-bound with distinct non-negative tabIds (Session A tabId=$tabA, Session B tabId=$tabB)."
             )
         } else {
+            val failureDetail = when {
+                retryA.isFailure -> "Session A retry handshake failed: ${retryA.exceptionOrNull()?.message}"
+                retryB.isFailure -> "Session B retry handshake failed: ${retryB.exceptionOrNull()?.message}"
+                stateA?.handshakeState != ExperimentalHandshakeState.BOUND ->
+                    "Session A failed to re-bind after router reconnect (state=${stateA?.handshakeState?.label}, tabId=$tabA)."
+                stateB?.handshakeState != ExperimentalHandshakeState.BOUND ->
+                    "Session B failed to re-bind after router reconnect (state=${stateB?.handshakeState?.label}, tabId=$tabB)."
+                tabA == null || tabA < 0 || tabB == null || tabB < 0 ->
+                    "One or both sessions re-bound with an invalid negative/null tabId (A=$tabA, B=$tabB)."
+                tabA == tabB ->
+                    "Session A and Session B collided on the same tabId=$tabA after reconnect."
+                else ->
+                    "Sessions did not both recover to BOUND with distinct non-negative tabIds after reconnect."
+            }
             markFail(
                 id = NoProxyCheckId.ROUTER_RECONNECT_RECOVERY,
-                observed = "A=${stateA?.handshakeState?.label}(tab=${stateA?.boundTabId}), B=${stateB?.handshakeState?.label}(tab=${stateB?.boundTabId})",
-                failure = "Sessions did not both recover to BOUND with distinct tabIds after reconnect."
+                observed = "Reconnect observed, but recovery incomplete: A=${stateA?.handshakeState?.label}(tab=$tabA), B=${stateB?.handshakeState?.label}(tab=$tabB)",
+                failure = failureDetail
             )
         }
     }
